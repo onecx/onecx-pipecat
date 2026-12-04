@@ -13,14 +13,21 @@ from onecx_pipecat.adapters.agent_config import AgentConfigError
 from onecx_pipecat.adapters.auth import AuthenticationError
 from onecx_pipecat.adapters.chat import ChatAccessError
 from onecx_pipecat.adapters.mcp import McpDiscovery, McpToolResult
-from onecx_pipecat.adapters.persistence import PersistenceError
-from onecx_pipecat.config import LlmSettings, Settings, SpeechSettings, VoiceSettings
+from onecx_pipecat.adapters.persistence import InMemoryPersistence, PersistenceError
+from onecx_pipecat.config import (
+    LlmSettings,
+    PersistenceSettings,
+    Settings,
+    SpeechSettings,
+    VoiceSettings,
+)
 from onecx_pipecat.container import AppContainer
 from onecx_pipecat.models import (
     AgentConfigSnapshot,
     AgentToolSnapshot,
     McpServerSnapshot,
     Principal,
+    StoredEntry,
     ToolProposal,
     VoiceEntry,
 )
@@ -166,6 +173,10 @@ def fake_container(
             llm=LlmSettings(provider_override="inmemory"),
             speech=SpeechSettings(turn_detection="client"),
             voice=VoiceSettings(origin_policy="off"),
+            # Fast retries so failure tests do not wait for production backoff.
+            persistence=PersistenceSettings(
+                retry_initial_secs=0.01, retry_max_secs=0.05, drain_timeout_secs=2.0
+            ),
         )
     )
     auth, chat, agent_config = FakeAuth(), FakeChat(), FakeAgentConfig()
@@ -183,8 +194,13 @@ def fake_container(
     return container
 
 
-class FakePersistence:
-    """A recording persistence that can be made to fail on the human/assistant write."""
+class FakePersistence(InMemoryPersistence):
+    """The in-memory store (with chat-svc's write rules) plus recording and failure injection.
+
+    ``fail_human`` / ``fail_assistant`` make every write of that kind fail with
+    a retryable error (``retryable=False`` for a permanent one) until cleared;
+    ``fail_writes`` fails the next N writes of any kind.
+    """
 
     def __init__(
         self,
@@ -192,36 +208,55 @@ class FakePersistence:
         fail_human: bool = False,
         fail_assistant: bool = False,
         human_delay: float = 0.0,
+        retryable: bool = True,
     ) -> None:
+        super().__init__(PersistenceSettings())
         self.human_delay = human_delay
-        self.entries: list[VoiceEntry] = []
         self.fail_human = fail_human
         self.fail_assistant = fail_assistant
+        self.retryable = retryable
+        self.fail_writes = 0
+        self.writes: list[VoiceEntry] = []
         self.appended_with: list[tuple[str, str, str]] = []
         self.history_messages: list[dict[str, str]] = []
         self.fail_history = False
+        self.fail_replay = False
+        self._chat_order: list[str] = []
 
-    async def append(
-        self,
-        session_id: str,
-        entry: VoiceEntry,
-        *,
-        apm_principal_token: str = "",
-        user_id: str = "",
-    ) -> str:
-        self.appended_with.append((session_id, apm_principal_token, user_id))
+    @property
+    def entries(self) -> list[StoredEntry]:
+        """Every stored entry, checkpoints included, in sequence order per chat."""
+        return [entry for chat_id in self._chat_order for entry in self.entries_of(chat_id)]
+
+    def entries_of(self, chat_id: str) -> list[StoredEntry]:
+        return self.chat_entries(chat_id)
+
+    async def put_entry(
+        self, chat_id: str, entry: VoiceEntry, *, apm_principal_token: str = "", user_id: str = ""
+    ) -> None:
+        self.appended_with.append((chat_id, apm_principal_token, user_id))
         if entry.kind.value == "HUMAN" and self.human_delay:
             await asyncio.sleep(self.human_delay)
+        if self.fail_writes > 0:
+            self.fail_writes -= 1
+            raise PersistenceError("persistence boom", retryable=self.retryable)
         if (entry.kind.value == "HUMAN" and self.fail_human) or (
             entry.kind.value == "ASSISTANT" and self.fail_assistant
         ):
-            raise RuntimeError("persistence boom")
-        entry_id = f"{session_id}:{len(self.entries) + 1}"
-        self.entries.append(entry)
-        return entry_id
+            raise PersistenceError("persistence boom", retryable=self.retryable)
+        if chat_id not in self._chat_order:
+            self._chat_order.append(chat_id)
+        await super().put_entry(
+            chat_id, entry, apm_principal_token=apm_principal_token, user_id=user_id
+        )
+        self.writes.append(entry)
 
-    async def list_entries(self, session_id: str) -> list[VoiceEntry]:
-        return list(self.entries)
+    async def replay(
+        self, chat_id: str, *, apm_principal_token: str = "", limit: int = 50
+    ) -> list[dict[str, str]]:
+        if self.fail_replay:
+            raise PersistenceError("replay boom", retryable=True)
+        return await super().replay(chat_id, apm_principal_token=apm_principal_token, limit=limit)
 
     async def history(
         self, chat_id: str, *, apm_principal_token: str = "", limit: int = 50

@@ -99,7 +99,8 @@ permission services (never to MCP servers).
 | `chat.history_max_messages`
 | `50`
 | Newest chat messages (`GET /internal/chats/{id}/messages`) loaded into the
-LLM context at session start.
+LLM context at session start, and newest Conversation Entries replayed into the
+context of a resumed run.
 
 | `speech.stt_provider`
 | `inmemory`
@@ -136,14 +137,39 @@ provider is selected. Each profile pairs an AWS Transcribe language code
 (`transcribe_language`) with an Amazon Polly voice (`polly_voice`, default
 `Joanna`), so one pinned language maps to both the STT and TTS deployments.
 
+| `speech.stt_max_restarts`
+| `3`
+| How often one session restarts its run with a fresh STT service after the
+STT service became unusable (its own reconnect attempts were exhausted). `0`
+never restarts. Env: `ONECX_SPEECH__STT_MAX_RESTARTS`.
+
 | `persistence.backend`
 | `chat`
-| `chat` saves voice turns to onecx-chat-svc and loads the chat history
-(`HttpChatPersistence`); `inmemory` is for tests and local development.
+| `chat` saves voice turns to onecx-chat-svc as Conversation Entries and loads
+the chat history (`HttpChatPersistence`); `inmemory` is for tests and local
+development.
 
 | `persistence.max_entries_per_session`
 | `512`
-| Soft cap on entries kept per session (`inmemory` backend only).
+| Soft cap on entries kept per chat (`inmemory` backend only).
+
+| `persistence.retry_initial_secs`
+| `0.5`
+| First backoff of the retry of a failed (retryable) entry write. The delay
+doubles up to `persistence.retry_max_secs`; the session takes no new turns
+until the write succeeded. Env: `ONECX_PERSISTENCE__RETRY_INITIAL_SECS`.
+
+| `persistence.retry_max_secs`
+| `10`
+| Longest backoff between retries of a failed entry write. Env:
+`ONECX_PERSISTENCE__RETRY_MAX_SECS`.
+
+| `persistence.drain_timeout_secs`
+| `10`
+| How long the end of a run (disconnect, STT restart, close) waits for queued
+entry writes before it interrupts open checkpoints; a resume waits as long and
+fails with a retryable `persistence_failed` otherwise. Env:
+`ONECX_PERSISTENCE__DRAIN_TIMEOUT_SECS`.
 
 | `permission.base_url`
 | `http://onecx-permission-svc:8080`
@@ -183,7 +209,9 @@ model or tool call without assistant speech counts as idle. Env:
 | `3600`
 | Seconds from `session_ready` until the session ends with
 `session_max_duration`, whatever its activity. `0` disables it. Keep it at or
-below the proxy timeouts in front of the service. Env:
+below the proxy timeouts in front of the service. It also bounds stale-run
+reconciliation: voice checkpoints older than this plus
+`voice.resume_grace_secs` are interrupted; with `0` they are not. Env:
 `ONECX_PIPELINE__MAX_SESSION_DURATION_SECS`.
 
 | `pipeline.max_audio_message_bytes`
@@ -213,6 +241,12 @@ missing, `null` or unparseable `Origin` is rejected. `off` skips the check and
 is intended for tests and local development only. A rejected connection is
 closed with code `1008` and reason `origin_not_allowed` before any session is
 created.
+
+| `voice.resume_grace_secs`
+| `60`
+| Seconds a disconnected session stays resumable with `resume_session` before
+it is closed for good. `0` closes a session on disconnect. Env:
+`ONECX_VOICE__RESUME_GRACE_SECS`.
 
 |===
 

@@ -1,15 +1,26 @@
 = Voice session
 
 The application exposes a WebSocket voice endpoint at `/ws/voice`. A voice
-session has two phases on the same socket:
+session has two phases on a socket:
 
 . *Handshake* — plain JSON messages handled by `VoiceSession` until a valid
-`start_session` has authenticated the user and pinned the agent.
-. *Pipeline* — the session builds one long-lived Pipecat pipeline and hands the
-socket to it. Pipecat's `FastAPIWebsocketTransport` and the OneCX frame
+`start_session` has authenticated the user and pinned the agent, or a valid
+`resume_session` has re-attached to a disconnected session.
+. *Run* — the session builds a Pipecat pipeline with fresh services and hands
+the socket to it. Pipecat's `FastAPIWebsocketTransport` and the OneCX frame
 serializer carry all further traffic.
 
-NOTE: Protocol version 4 makes the `session_closed` `reason` a closed set of typed
+A session outlives its socket: a disconnect ends the run, not the session, and
+`resume_session` starts a new run within the same session (see
+<<recovery>>).
+
+NOTE: Protocol version 5 adds deterministic recovery: the `resume_session`
+handshake command, `session_ready.resumed`, `error.retryable`, the
+`capability_restored` event, the structured `degraded_capability` fields
+`capability`, `server` and `tool`, the `session_not_found` error code and the
+`persistence_inconsistent` closing reason. All changes are additive, so version
+4 clients keep working. `turn_complete.entry_id` is now the entry's idempotency
+key. Protocol version 4 makes the `session_closed` `reason` a closed set of typed
 outcomes and adds the session limit outcomes `session_max_duration`,
 `session_idle_timeout` and `audio_message_too_large` (see <<session-limits>>).
 Protocol version 3 adds `ai_context` to `start_session` and the
@@ -39,7 +50,9 @@ servers) for the whole session: an optional `agent_config_version` selects an
 exact saved version id; omission or null selects the agent's active version;
 . builds the LLM (provider credentials are resolved from
 `ONECX_CREDENTIALS__REFS`) and the speech services for the pinned language;
-. discovers MCP tools once and keeps only those that resolve to `ALWAYS_ALLOW`.
+. discovers MCP tools once and keeps only those that resolve to `ALWAYS_ALLOW`;
+. in the background, interrupts voice checkpoints of other sessions in the chat
+that are older than any live session can be (see <<stale-runs>>).
 
 Every step fails closed: a typed `error` event, then `session_closed` (reason
 `start_failed`), then the connection closes with code `1008`. A failed start
@@ -63,15 +76,22 @@ accepted.
 
 [source]
 ----
-transport.input() -> session control -> STT -> transcript events -> user aggregator
-  -> context sync -> LLM -> context sync -> TTS -> wire events
-  -> transport.output() [records/snapshots captions] -> captions settled
-  -> assistant aggregator
+transport.input() -> session control -> persistence gate -> STT -> transcript events
+  -> user aggregator -> context sync -> LLM -> context sync [marks response starts]
+  -> TTS -> reply binding -> wire events
+  -> transport.output() [records/snapshots captions, extends checkpoints]
+  -> captions settled -> assistant aggregator
 ----
 
 * `transport.input()` / `transport.output()` are Pipecat's
 `FastAPIWebsocketTransport` with `OnecxFrameSerializer`.
 * *Session control* handles `context_update`, `refresh_token`, `stop` and malformed commands.
+* The *persistence gate* drops user audio and turn starts while conversation
+persistence is failing, so no new turn begins until the history is consistent
+again (see <<failures>>).
+* The *reply binding* after the TTS binds each TTS turn's caption `context_id`
+to its assistant reply, so a delivered caption extends the right reply's
+checkpoint.
 * *STT*, *LLM* and *TTS* are Pipecat services (AWS Transcribe / Polly and the
 agent's configured OpenAI, Ollama or Anthropic provider). With the `inmemory`
 speech provider and `ONECX_LLM__PROVIDER_OVERRIDE=inmemory` deterministic
@@ -99,6 +119,9 @@ Messages are JSON objects with a `type` field.
 [cols="1,3",options="header"]
 |===
 | `type` | Meaning
+
+| `resume_session`
+| Handshake only, instead of `start_session`. `session_id` (from `session_ready`), `apm_principal_token`, optional `authorization`. Re-attaches to a disconnected session within its grace period; see <<recovery>>.
 
 | `start_session`
 | Handshake only. `agent_id`, `chat_id`, `apm_principal_token`, optional `authorization`, optional `agent_config_version` (saved version id; omission or null selects the active version), optional `ai_context` (list of strings, at most 20 entries of at most 8000 characters each; a malformed or over-limit list rejects the command).
@@ -131,17 +154,18 @@ Anything else (invalid JSON, unknown `type`, invalid base64) is answered with
 |===
 | `kind` | Meaning
 
-| `session_ready` | Handshake done; carries `session_id`, `agent_id`, `agent_config_version` (pinned version id), `schema_version`, `protocol_version`.
-| `degraded_capability` | An MCP server was unreachable at discovery; its tools are missing.
+| `session_ready` | Handshake done; carries `session_id`, `agent_id`, `agent_config_version` (pinned version id), `schema_version`, `protocol_version` and `resumed` (`true` after `resume_session`).
+| `degraded_capability` | A capability is missing: `capability` `mcp` with the `server`, when it was unreachable at discovery (its tools are missing), or with the `server` and `tool` when one tool call failed. `reason` is a readable summary.
+| `capability_restored` | A degraded capability works again: `capability` `persistence` (new turns are accepted again) or `stt` (speech recognition was restarted).
 | `transcript` | `text` and `state` (`PARTIAL` interim, `FINAL`). Only the final text becomes a durable entry.
 | `user_started_speaking` / `user_stopped_speaking` | A user turn started (while the assistant speaks: a barge-in) or ended. Sent in both turn-detection modes.
 | `assistant_text` | One synthesized sentence of the reply (`text`), sent urgently without waiting for audio playback.
 | `assistant_audio` | Base64 PCM16 `audio` with `sample_rate`, `num_channels`.
 | `bot_started_speaking` / `bot_stopped_speaking` | Playback state of the assistant.
 | `interrupted` | The user barged in; drop queued assistant audio.
-| `turn_complete` | `entry_id` of the persisted assistant entry; sent only after it was persisted.
-| `error` | `code` and `message`; see below.
-| `session_closed` | `reason`, the typed outcome: `client_stopped`, `token_expired`, `context_inconsistent`, `start_failed`, `pipeline_ended`, or a session limit (`session_max_duration`, `session_idle_timeout`, `audio_message_too_large`). The last message before the socket closes.
+| `turn_complete` | `entry_id`, the idempotency key of the persisted assistant entry; sent only after it was persisted.
+| `error` | `code`, `message` and `retryable` (`true` when the session keeps running and the failure clears by itself or on a retry); see below.
+| `session_closed` | `reason`, the typed outcome: `client_stopped`, `token_expired`, `context_inconsistent`, `persistence_inconsistent`, `start_failed`, `pipeline_ended`, or a session limit (`session_max_duration`, `session_idle_timeout`, `audio_message_too_large`). The last message before the socket closes.
 |===
 
 Example turn with server VAD:
@@ -158,7 +182,7 @@ Example turn with server VAD:
 {"kind": "assistant_text", "text": "It is sunny."}
 {"kind": "assistant_audio", "audio": "AAAA...", "sample_rate": 16000, "num_channels": 1}
 {"kind": "bot_stopped_speaking"}
-{"kind": "turn_complete", "entry_id": "abc:2"}
+{"kind": "turn_complete", "entry_id": "voice:5f0c...:r1:a1"}
 ----
 
 With client turn detection the audio is wrapped in `user_started_speaking` and
@@ -183,25 +207,34 @@ cancelled, the output transport drops queued audio, the client receives
 `interrupted`, and the assistant aggregator closes the turn as interrupted.
 Sentences already sent as `assistant_text` but not yet played stay part of the
 reply.
-* *Persistence* is driven by the aggregators' turn events and writes to the
-anchored chat (onecx-chat-svc, with the user's current token; the in-memory
-backend is for tests). The user turn ends
-with one `HUMAN` entry (empty or noise-only input stays ephemeral). The
-assistant turn ends with one `ASSISTANT` entry with status `COMPLETED` or
-`INTERRUPTED`. A `COMPLETED` entry holds Pipecat's aggregated reply; an `INTERRUPTED`
-entry holds every `assistant_text` segment delivered for the reply, spoken or
-not, and the LLM context keeps the same text before the next inference. This
-includes the text-only fallback for a handled TTS failure, but excludes text
-from synthesis cancelled by interruption. There is no browser-render
-acknowledgement.
-`turn_complete` is sent only after the assistant entry is stored. If no sentence had
-been sent yet when the user interrupted, no assistant entry is written.
-chat-svc's `Message` has no status field, so an `INTERRUPTED` entry is stored as
-the text sent to the client.
-* *Persistence failure:* `error{persistence_failed}` and no `turn_complete`; no
-history is fabricated. Pipecat starts the LLM before the user-turn event
-fires, so after a failed `HUMAN` write the reply of that turn is spoken but
-neither persisted nor acknowledged.
+* *Persistence* is driven by the aggregators' turn events and the delivered
+captions, and writes Conversation Entries to the anchored chat
+(`PUT /internal/chats/{chatId}/conversation-entries` on onecx-chat-svc, with the
+user's current token; the in-memory backend is for tests). Each entry is
+identified by an idempotency key `voice:<session id>:r<run>:u<n>` (human) or
+`...:a<n>` (assistant); the first write allocates its sequence number, so the
+durable order is the conversation order.
+** The user turn ends with one `HUMAN` entry, written directly as `COMPLETED`
+(empty or noise-only input stays ephemeral; partial transcripts are never
+written).
+** An assistant reply is one `ASSISTANT` entry. Only complete text segments
+delivered to the client count: every `assistant_text` written to the
+WebSocket extends the reply's hidden `IN_PROGRESS` checkpoint with the
+cumulative delivered text. Token deltas and sentences that were not delivered
+never become durable. The checkpoint is terminalized with the same delivered
+text: `COMPLETED` at the natural end, `INTERRUPTED` on barge-in, stop,
+disconnect or stale-run reconciliation. A reply that delivered no complete
+segment writes no entry at all.
+** An `INTERRUPTED` entry therefore holds every segment delivered for the
+reply, spoken or not, and the LLM context keeps the same text before the next
+inference. This includes the text-only fallback for a handled TTS failure, but
+excludes text from synthesis cancelled by interruption. There is no
+browser-render acknowledgement.
+** `turn_complete` is sent only after the terminal assistant entry is stored.
+chat-svc copies an entry into the chat's messages when it first becomes
+terminal; `IN_PROGRESS` checkpoints are excluded from replay and typed history.
+** Writes are ordered and retried by the session (see <<failures>>); no history
+is fabricated.
 
 == Errors
 
@@ -218,14 +251,27 @@ Running session:
 and close code 1008. Checked periodically, also while idle.
 * `session_max_duration`, `session_idle_timeout`, `audio_message_too_large` — a
 session limit was reached; see <<session-limits>>.
-* `principal_mismatch` — `refresh_token` for a different user; not applied.
+* `principal_mismatch` — `refresh_token` or `resume_session` for a different user; not applied.
 * `illegal_state` — a command in the wrong state (for example a second `start_session`).
 * `bad_command` — malformed client message.
-* `stt_failed`, `llm_failed`, `tts_failed` — service failures. Provider failures
-are non-fatal; unrecoverable interrupted-context inconsistency reports
-`llm_failed` and closes the session rather than allowing further inference.
-The final `session_closed` reason is `context_inconsistent`.
-* `persistence_failed` — see above.
+* `stt_failed` (`retryable`) — speech recognition failed for an utterance; the
+next one is recognized again, if necessary by a restarted STT service (see
+<<failures>>).
+* `llm_failed`, `tts_failed` — service failures. Provider failures are
+non-fatal; unrecoverable interrupted-context inconsistency reports `llm_failed`
+and closes the session rather than allowing further inference. The final
+`session_closed` reason is `context_inconsistent`.
+* `persistence_failed` — with `retryable: true` the session takes no new turns
+until the write was retried successfully (`capability_restored{persistence}`);
+with `retryable: false` the session closes with `persistence_inconsistent`. A
+failed `resume_session` reports it too.
+
+Resume: `session_not_found` (no resumable session with that id: unknown,
+closed, or the grace period passed), `authentication_failed`,
+`principal_mismatch`, `chat_not_accessible`, `voice_not_permitted`,
+`persistence_failed` (retryable: the durable state could not be restored yet).
+A failed resume closes the connection with `1013` when it is retryable and
+`1008` otherwise; the session itself stays resumable.
 
 [#session-limits]
 == Session limits
@@ -250,13 +296,110 @@ and may start a new session. The maximum duration should not exceed the
 proxy and load balancer timeouts in front of the service (see
 xref:deployment.adoc[Deployment]).
 
+[#recovery]
+== Recovery and failure semantics
+
+A voice session keeps its identity across connections: the principal, the
+chat, the pinned agent configuration, the allowed tools and the durable entry
+writer belong to the session. Each pipeline is one *run* with freshly built
+LLM, STT and TTS services; nothing of a run is reused by the next one.
+
+[source]
+----
+CREATED --start--> READY --disconnect--> DETACHED --resume--> READY
+                     |                      |
+                     +--stop/limit/expiry---+--grace period/expiry--> CLOSED
+----
+
+=== Disconnect and resume
+
+* *Disconnect* ends the active run: Pipecat cancels it, the reply in flight is
+terminalized as `INTERRUPTED` with its delivered text, queued writes are given
+`persistence.drain_timeout_secs` to land, and any checkpoint still open is
+interrupted. The session then waits, `DETACHED`, for `voice.resume_grace_secs`
+(default 60 s). Token expiry and the maximum duration keep being checked while
+it waits. With a grace period of `0` a disconnect closes the session.
+* *Resume* is `resume_session` as the first message of a new connection, with
+the `session_id` from `session_ready`. The tokens are verified again and must
+belong to the session's user and tenant; chat access and the voice permission
+are checked again. A run that is still attached (a half-open connection) is
+ended first, so a session has one connection at a time. Then:
+. every queued write must land;
+. open checkpoints of earlier runs of the session are interrupted;
+. the LLM context is rebuilt from the durable entries
+(`GET .../conversation-entries`, sequence order, without `IN_PROGRESS`), newest
+`chat.history_max_messages` kept, after the current system prompt;
+. a new run starts and `session_ready{resumed: true}` is sent.
+* *A resume never revives an abandoned execution.* The new run starts only
+after the old one was torn down, drained and reconciled. It replays durable
+entries only; partial transcripts and undelivered text were never durable. It
+starts no inference by itself: a trailing human entry whose reply was lost
+stays history until the user speaks again.
+* The context of a resumed run comes from the Conversation Entries only. Typed
+chat messages are not stored as Conversation Entries yet, so typed history from
+before the session is not part of a resumed context.
+* The session registry is process-local: a resume must reach the replica that
+holds the session (see xref:deployment.adoc[Deployment]).
+
+[#stale-runs]
+=== Stale runs
+
+An `IN_PROGRESS` checkpoint whose run was abandoned is reconciled to
+`INTERRUPTED` with its stored text:
+
+* at the end of every run and when the session closes, for every checkpoint
+the session's writer knows to be open;
+* on resume, for every open checkpoint of an earlier run of the session
+(`GET .../conversation-entries?status=IN_PROGRESS`);
+* at start and resume, best effort, for voice checkpoints of other sessions in
+the chat last modified more than `pipeline.max_session_duration_secs` +
+`voice.resume_grace_secs` ago. No live session can be that old, so this also
+covers a crashed replica. chat-svc applies the age filter on its own clock
+(`modifiedBeforeSecs`). The reconciling write echoes the entry's stored type
+and configuration version; an entry that is already terminal counts as
+reconciled, and failures are only logged. With an unlimited maximum duration
+(`0`) this step is skipped.
+
+[#failures]
+=== Partial dependency failure
+
+* *Speech recognition:* a failed utterance yields `error{stt_failed,
+retryable: true}` and leaves nothing behind; the session stays ready and the
+next utterance is recognized again. When the STT service gives up for good
+(Pipecat's own reconnect attempts are exhausted), the session restarts the run
+in place on the same connection with a fresh STT service, replaying the
+durable entries as on resume, and sends `capability_restored{stt}`. At most
+`speech.stt_max_restarts` restarts per session (default 3).
+* *MCP tool:* a failed call is not retried. The model receives one structured
+result, `{"error": {"code": "tool_unavailable", "tool", "message",
+"retryable": false}, "instruction": "Continue without this tool ..."}`, and the
+client one `degraded_capability{capability: mcp, server, tool}`. Calling the
+same failed tool again in the same user turn returns the same result without
+another call or event; the next user turn may try it again.
+* *Persistence:* writes are sent one at a time in conversation order; a newer
+write of a queued entry replaces the queued one. A retryable failure (service
+unreachable, 5xx, 429, rejected token) sends one
+`error{persistence_failed, retryable: true}` and retries the same write with
+exponential backoff (`persistence.retry_initial_secs` to
+`persistence.retry_max_secs`; the PUT is idempotent). Until every queued write
+has landed the session takes no new turns: user audio and turn starts are
+dropped, while a reply already streaming finishes and queues its writes. Then
+`capability_restored{persistence}` is sent. A non-retryable failure (a write
+chat-svc rejects) means the history could diverge: `error{persistence_failed,
+retryable: false}`, then `session_closed{persistence_inconsistent}`.
+* A `stop` while persistence is failing waits for the reply's writes (up to
+20 s) and the writer queue (twice `persistence.drain_timeout_secs`) before
+`session_closed`.
+
 == Closing
 
-The session ends on `stop`, token expiry, a session limit, a failed start, client
-disconnect, or unrecoverable interrupted-context inconsistency.
-In every case the Pipecat worker is cancelled, the final events are sent and the
-socket is closed (1008 on start failure, token expiry and an oversized audio
-message, 1000 otherwise).
+The session ends for good on `stop`, token expiry, a session limit, a failed
+start, unrecoverable interrupted-context inconsistency, a non-retryable
+persistence failure, or when a disconnected session's grace period passes. In
+every case the Pipecat worker is cancelled, queued writes are drained and open
+checkpoints interrupted, the final events are sent and the socket is closed
+(1008 on start failure, token expiry and an oversized audio message, 1000
+otherwise). A client disconnect only detaches the session (see <<recovery>>).
 
 == Speech provider and language
 

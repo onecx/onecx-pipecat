@@ -8,11 +8,13 @@ from pipecat.frames.frames import (
     CancelFrame,
     CancelWorkerFrame,
     Frame,
+    InputAudioRawFrame,
     InputTransportMessageFrame,
     InterruptionFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     OutputTransportMessageUrgentFrame,
+    ProposedUserStartedSpeakingFrame,
     TTSTextFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
@@ -71,6 +73,31 @@ class SessionControl(FrameProcessor):
         else:
             for event in await self._dispatch(command):
                 await self._emit(event)
+
+
+class PersistenceGate(FrameProcessor):
+    """Takes no new user turns while conversation persistence is failing.
+
+    Until the failed write was retried successfully the durable history would
+    fall behind the conversation, so user audio and client turn starts are
+    dropped before speech recognition and VAD. A turn already in progress may
+    still end, control commands still pass, and a reply already streaming
+    finishes; its writes queue behind the retry.
+    """
+
+    def __init__(self, blocked: Callable[[], bool], **kwargs) -> None:
+        super().__init__(name="PersistenceGate", **kwargs)
+        self._blocked = blocked
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if (
+            direction is FrameDirection.DOWNSTREAM
+            and isinstance(frame, InputAudioRawFrame | ProposedUserStartedSpeakingFrame)
+            and self._blocked()
+        ):
+            return
+        await self.push_frame(frame, direction)
 
 
 class WireEvents(FrameProcessor):

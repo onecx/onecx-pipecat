@@ -106,6 +106,9 @@ class SpeechSettings(BaseSettings):
             "en": AwsSpeechProfile(transcribe_language="en-US", polly_voice="Joanna"),
         }
     )
+    # How often one session restarts its run with a fresh STT service after the
+    # STT service became unusable (its own reconnect attempts were exhausted).
+    stt_max_restarts: int = Field(default=3, ge=0)
 
 
 class PersistenceSettings(BaseSettings):
@@ -114,6 +117,14 @@ class PersistenceSettings(BaseSettings):
     # "chat" saves to onecx-chat-svc; "inmemory" is for tests and local runs.
     backend: Literal["chat", "inmemory"] = "chat"
     max_entries_per_session: int = 512
+    # Backoff of the retry of a failed (retryable) entry write; the session takes
+    # no new turns until it succeeded. It doubles from the initial delay up to the maximum.
+    retry_initial_secs: float = Field(default=0.5, gt=0)
+    retry_max_secs: float = Field(default=10.0, gt=0)
+    # How long a run's teardown (disconnect, STT restart) waits for queued entry
+    # writes before it reconciles open checkpoints. A resume waits for the queue
+    # this long, too, and fails with a retryable ``persistence_failed`` otherwise.
+    drain_timeout_secs: float = Field(default=10.0, gt=0)
 
 
 class PermissionSettings(BaseSettings):
@@ -188,6 +199,9 @@ class VoiceSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="ONECX_VOICE__")
 
     origin_policy: Literal["deny", "same-host", "off"] = "deny"
+    # Seconds a disconnected session stays resumable with ``resume_session``
+    # before it is closed for good; 0 closes it on disconnect.
+    resume_grace_secs: float = Field(default=60.0, ge=0)
 
 
 class Settings(BaseSettings):

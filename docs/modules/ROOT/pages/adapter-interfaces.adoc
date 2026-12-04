@@ -104,33 +104,58 @@ Pipecat STT and TTS services per session for the pinned language
 == Persistence
 
 * Protocol: `ConversationPersistence`, keyed by chat id --
-  `append(chat_id, entry, *, apm_principal_token, user_id) -> id` and
+  `put_entry(chat_id, entry, *, apm_principal_token, user_id) -> None`,
+  `replay(chat_id, *, apm_principal_token, limit) -> list[{role, content}]`,
+  `open_entries(chat_id, *, apm_principal_token, older_than_secs) -> list[StoredEntry]` and
   `history(chat_id, *, apm_principal_token, limit) -> list[{role, content}]`
 * Chat: `HttpChatPersistence` (default)
 * In-memory: `InMemoryPersistence` (tests and local runs)
 
-`HttpChatPersistence` calls onecx-chat-svc with the service token and the
-user's propagated `apm-principal-token`; failures raise `PersistenceError`.
+A `VoiceEntry` is one write of a Conversation Entry: `kind` (`HUMAN` or
+`ASSISTANT`), `text`, `idempotency_key`, `status` (`IN_PROGRESS`, `COMPLETED`,
+`INTERRUPTED`) and `agent_config_version`, stamped from the session's pinned
+version id at the shared save boundary. Writing a key again updates the entry
+under chat-svc's rules: the first write allocates the entry's sequence number,
+the kind and a recorded configuration version never change, an identical
+write is a no-op, an `IN_PROGRESS` checkpoint's text only grows, and a terminal
+entry never changes.
 
-* `append` sends `POST /internal/chats/{id}/messages` with `skipAIProcessing`
-(so chat-svc stores the message without forwarding it to the AI service):
-`HUMAN` becomes `{type: HUMAN, userId, text}`, `ASSISTANT` becomes
-`{type: ASSISTANT, text}`. Both include `agentConfigVersion`, stamped from
-the session's pinned version id at the shared save boundary. The `Message`
-schema has no status, so an
-`INTERRUPTED` assistant entry is stored from `assistant_text` segments written
-to the WebSocket, spoken or not, including the text-only fallback for a handled
-TTS failure. A successful write is not a browser-render acknowledgement.
-Other entry kinds are rejected. The id comes from the response body or the
-`Location` header.
+`HttpChatPersistence` calls onecx-chat-svc with the service token and the
+user's propagated `apm-principal-token`. Failures raise `PersistenceError`
+with `retryable` (transport failures, 5xx, 401, 403, 408, 425 and 429) and
+chat-svc's problem `code` (`INVALID_STATE` for a write to a terminal entry,
+`IDEMPOTENCY_CONFLICT` for an incompatible one).
+
+* `put_entry` sends `PUT /internal/chats/{chatId}/conversation-entries` with
+`{idempotencyKey, type, status, text, agentConfigVersion}` and, for `HUMAN`,
+`userId`. chat-svc creates the chat `Message` (typed history) itself when an
+entry first becomes terminal, with the `userId` for a `HUMAN` entry. Other
+entry kinds are rejected.
+* `replay` sends `GET .../conversation-entries`, which returns the entries in
+sequence order without `IN_PROGRESS` checkpoints, and returns the newest `limit`
+terminal `HUMAN`/`ASSISTANT` entries as LLM context. It rebuilds the context
+of a resumed run.
+* `open_entries` sends `GET .../conversation-entries?status=IN_PROGRESS`,
+with `modifiedBeforeSecs` when `older_than_secs` is given: chat-svc then
+returns only checkpoints last modified that long ago, measured on its own
+clock. It drives stale-run reconciliation.
 * `history` sends `GET /internal/chats/{id}/messages` (404 means no messages
 yet), orders by `creationDate`, keeps `HUMAN` as `user` and `ASSISTANT` as
 `assistant` (system, unknown and blank messages are skipped) and returns the
-newest `limit` messages.
+newest `limit` messages. It seeds a new session, since typed chat is not
+stored as Conversation Entries yet.
 
-`InMemoryPersistence` assigns a stable entry id per key and preserves order.
-It enforces `persistence.max_entries_per_session` by evicting the oldest entry
+`InMemoryPersistence` enforces the same write rules and filters, and returns
+the terminal entries as `history`. It enforces
+`persistence.max_entries_per_session` per chat by evicting the oldest entry
 when the cap is exceeded.
+
+The session does not call the adapter directly while a run is active: its
+`EntryWriter` (`pipeline/entries.py`) sends one write at a time in submission
+order, coalesces newer writes of a queued key, retries retryable failures with
+backoff and keeps the ledger of open checkpoints that reconciliation
+terminalizes. See xref:voice-session.adoc#failures[Partial dependency failure].
+
 == Permission
 
 * Protocol: `PermissionAdapter` —

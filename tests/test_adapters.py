@@ -53,11 +53,9 @@ def _client(handler) -> httpx.AsyncClient:
 async def test_persistence_round_trip():
     store = InMemoryPersistence()
     entry = VoiceEntry(kind=VoiceEntryKind.HUMAN, text="hi", idempotency_key="k1")
-    entry_id = await store.append("s1", entry)
-    entries = await store.list_entries("s1")
-    assert len(entries) == 1
-    fetched = await store.get("s1", entry_id)
-    assert fetched is not None and fetched.text == "hi"
+    await store.put_entry("s1", entry)
+    entries = store.chat_entries("s1")
+    assert [(e.idempotency_key, e.text, e.sequence) for e in entries] == [("k1", "hi", 1)]
 
 
 async def test_persistence_evicts_oldest_entry_when_cap_exceeded():
@@ -68,20 +66,22 @@ async def test_persistence_evicts_oldest_entry_when_cap_exceeded():
             text=f"m{i}",
             idempotency_key=f"k{i}",
         )
-        await store.append("s1", entry)
-    entries = await store.list_entries("s1")
-    assert len(entries) == 3
+        await store.put_entry("s1", entry)
     # The oldest two entries (m0, m1) are evicted; the newest three remain.
-    assert [e.text for e in entries] == ["m2", "m3", "m4"]
+    assert [e.text for e in store.chat_entries("s1")] == ["m2", "m3", "m4"]
 
 
 async def test_persistence_eviction_is_per_session():
     store = InMemoryPersistence(PersistenceSettings(max_entries_per_session=2))
     for i in range(3):
-        await store.append("s1", VoiceEntry(kind=VoiceEntryKind.HUMAN, text=f"a{i}"))
-    await store.append("s2", VoiceEntry(kind=VoiceEntryKind.HUMAN, text="s2-0"))
-    assert [e.text for e in await store.list_entries("s1")] == ["a1", "a2"]
-    assert [e.text for e in await store.list_entries("s2")] == ["s2-0"]
+        await store.put_entry(
+            "s1", VoiceEntry(kind=VoiceEntryKind.HUMAN, text=f"a{i}", idempotency_key=f"a{i}")
+        )
+    await store.put_entry(
+        "s2", VoiceEntry(kind=VoiceEntryKind.HUMAN, text="s2-0", idempotency_key="b0")
+    )
+    assert [e.text for e in store.chat_entries("s1")] == ["a1", "a2"]
+    assert [e.text for e in store.chat_entries("s2")] == ["s2-0"]
 
 
 # --- JWT/JWKS verification (real signature + issuer + expiry) -----------

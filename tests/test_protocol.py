@@ -4,8 +4,13 @@ from onecx_pipecat.protocol import (
     MAX_AI_CONTEXT_ENTRIES,
     MAX_AI_CONTEXT_ENTRY_CHARS,
     PROTOCOL_VERSION,
+    CapabilityRestored,
     ContextUpdate,
+    DegradedCapability,
+    ErrorEvent,
+    ResumeSession,
     SessionClosed,
+    SessionReady,
     StartSession,
     decode_command,
 )
@@ -18,8 +23,53 @@ _START = {
 }
 
 
-def test_protocol_version_is_four():
-    assert PROTOCOL_VERSION == 4
+def test_protocol_version_is_five():
+    assert PROTOCOL_VERSION == 5
+
+
+def test_resume_session_decodes_with_either_token_spelling():
+    for token_key in ("apm_principal_token", "apm-principal-token"):
+        command = decode_command(
+            {"type": "resume_session", "session_id": "s-1", token_key: "tok", "authorization": "B"}
+        )
+        assert command == ResumeSession(
+            session_id="s-1", apm_principal_token="tok", authorization="B"
+        )
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"type": "resume_session", "apm_principal_token": "tok"},
+        {"type": "resume_session", "session_id": "", "apm_principal_token": "tok"},
+        {"type": "resume_session", "session_id": 7, "apm_principal_token": "tok"},
+        {"type": "resume_session", "session_id": "s-1"},
+    ],
+)
+def test_malformed_resume_session_is_rejected(raw):
+    assert decode_command(raw) is None
+
+
+def test_recovery_fields_are_additive_with_backward_compatible_defaults():
+    ready = SessionReady(session_id="s", agent_id="a", schema_version="1", agent_config_version="v")
+    assert ready.model_dump()["resumed"] is False
+    assert ready.model_dump()["protocol_version"] == 5
+    assert ErrorEvent(code="stt_failed", message="m").retryable is False
+    assert DegradedCapability(reason="r").model_dump() == {
+        "kind": "degraded_capability",
+        "reason": "r",
+        "capability": "",
+        "server": "",
+        "tool": "",
+    }
+    assert CapabilityRestored(capability="stt").model_dump() == {
+        "kind": "capability_restored",
+        "capability": "stt",
+    }
+
+
+def test_persistence_inconsistent_is_a_session_closed_reason():
+    assert SessionClosed(reason="persistence_inconsistent").reason == "persistence_inconsistent"
 
 
 def test_start_session_without_ai_context_defaults_to_empty():
