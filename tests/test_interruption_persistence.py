@@ -80,14 +80,13 @@ def test_ending_session_persists_caption_before_audio(monkeypatch, ending):
     persisted = threading.Event()
 
     class SlowPersistence(FakePersistence):
-        async def append(self, session_id, entry, **kwargs):
+        async def put_entry(self, chat_id, entry, **kwargs):
             if entry.kind is VoiceEntryKind.ASSISTANT:
                 entered.set()
                 await asyncio.to_thread(release.wait)
-            entry_id = await super().append(session_id, entry, **kwargs)
-            if entry.kind is VoiceEntryKind.ASSISTANT:
+            await super().put_entry(chat_id, entry, **kwargs)
+            if entry.kind is VoiceEntryKind.ASSISTANT and entry.status.terminal:
                 persisted.set()
-            return entry_id
 
     monkeypatch.setattr(
         session_module, "build_llm", lambda *args: InMemoryLLM(reply="Caption before stop.")
@@ -229,11 +228,11 @@ def test_barge_in_after_a_slow_human_save_persists_the_interrupted_turn_first(sl
     release = threading.Event()
 
     class GatedPersistence(FakePersistence):
-        async def append(self, session_id, entry, **kwargs):
+        async def put_entry(self, chat_id, entry, **kwargs):
             if entry.kind is VoiceEntryKind.HUMAN:
                 entered.set()
                 await asyncio.to_thread(release.wait)
-            return await super().append(session_id, entry, **kwargs)
+            return await super().put_entry(chat_id, entry, **kwargs)
 
     persistence = GatedPersistence()
     container.persistence = persistence  # type: ignore[assignment]

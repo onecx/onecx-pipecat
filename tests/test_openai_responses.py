@@ -31,6 +31,7 @@ from onecx_pipecat.models import (
     ProviderSnapshot,
 )
 from onecx_pipecat.pipeline.captions import CaptionLedger
+from onecx_pipecat.pipeline.entries import EntryWriter
 from onecx_pipecat.pipeline.persistence import attach_persistence
 from onecx_pipecat.pipeline.tools import build_tools_schema
 from onecx_pipecat.services.credentials import CredentialResolver
@@ -166,7 +167,6 @@ async def _run_pipeline(
 
     async def save(entry):
         entries.append(entry)
-        return f"entry-{len(entries)}"
 
     async def emit(_event):
         pass
@@ -174,11 +174,12 @@ async def _run_pipeline(
     async def fatal_context_failure(error):
         raise error
 
-    context_in, context_out = attach_persistence(
+    context_in, context_out, _binding = attach_persistence(
         user,
         assistant,
-        save,
+        EntryWriter(save),
         emit,
+        key_prefix="r1",
         captions=CaptionLedger(),
         context=context,
         fatal_context_failure=fatal_context_failure,

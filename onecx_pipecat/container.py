@@ -22,6 +22,7 @@ from onecx_pipecat.adapters.factory import (
     build_service_auth,
 )
 from onecx_pipecat.config import Settings
+from onecx_pipecat.registry import SessionRegistry
 from onecx_pipecat.services.credentials import CredentialResolver
 
 
@@ -54,6 +55,7 @@ class AppContainer:
         self.persistence: ConversationPersistence = build_persistence(self.settings, service_auth)
         self.permission: PermissionAdapter = build_permission(self.settings, service_auth)
         self.mcp: McpAdapter = build_mcp(self.settings)
+        self.sessions = SessionRegistry()
 
     def adapters(self) -> AdapterSummary:
         return AdapterSummary(

@@ -1,8 +1,9 @@
 """Assembles the long-lived Pipecat pipeline of one voice session.
 
-``transport.input() -> control -> stt -> transcripts -> user aggregator
--> context sync -> llm -> context sync -> tts -> wire events
--> transport.output() -> captions settled -> assistant aggregator``
+``transport.input() -> control -> persistence gate -> stt -> transcripts
+-> user aggregator -> context sync -> llm -> context sync -> tts
+-> reply binding -> wire events -> transport.output() -> captions settled
+-> assistant aggregator``
 
 Captions (``assistant_text``) are sent after sentence synthesis completes and
 urgently, independently of audio playback, which the output transport paces in
@@ -14,8 +15,11 @@ Turn boundaries come either from a VAD analyzer in the user aggregator
 pause once a transcript arrived) or from the client (``user_started_speaking`` /
 ``user_stopped_speaking``) through Pipecat's external turn strategies. Either
 way the user aggregator, interruption handling and the assistant aggregator are
-stock Pipecat; only the OneCX pieces (control, wire events, persistence) are
-custom.
+stock Pipecat; only the OneCX pieces (control, persistence gate, wire events,
+persistence) are custom.
+
+The pipeline is one *run* of a voice session: a disconnect ends it, and a
+resume or an STT restart builds a new one with fresh services.
 """
 
 from __future__ import annotations
@@ -53,14 +57,14 @@ from pipecat.turns.user_stop import SpeechTimeoutUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies, UserTurnStrategies
 
 from onecx_pipecat.config import Settings
-from onecx_pipecat.models import VoiceEntry
 from onecx_pipecat.pipeline.captions import (
     CaptionLedger,
     CaptionWebsocketOutputTransport,
     install_caption_transport,
 )
+from onecx_pipecat.pipeline.entries import EntryWriter
 from onecx_pipecat.pipeline.persistence import attach_persistence
-from onecx_pipecat.pipeline.processors import SessionControl, WireEvents
+from onecx_pipecat.pipeline.processors import PersistenceGate, SessionControl, WireEvents
 from onecx_pipecat.pipeline.serializer import OnecxFrameSerializer
 from onecx_pipecat.protocol import Command, EndReason, ErrorEvent, Event
 
@@ -102,11 +106,15 @@ def build_voice_pipeline(
     llm: FrameProcessor,
     stt: FrameProcessor,
     tts: FrameProcessor,
-    save_entry: Callable[[VoiceEntry], Awaitable[str]],
+    writer: EntryWriter,
+    key_prefix: str,
     dispatch: Callable[[Command], Awaitable[list[Event]]],
     fatal_context_failure: Callable[[Exception], Awaitable[None]],
     limit_exceeded: Callable[[EndReason], None] | None = None,
     vad_analyzer: VADAnalyzer | None = None,
+    on_disconnected: Callable[[], None] | None = None,
+    on_stt_unusable: Callable[[], bool] | None = None,
+    on_user_turn_started: Callable[[], None] | None = None,
 ) -> PipelineWorker:
     sample_rate = settings.speech.sample_rate_hz
     transport = FastAPIWebsocketTransport(
@@ -130,15 +138,21 @@ def build_voice_pipeline(
     captions = CaptionLedger()
     install_caption_transport(transport, captions)
     assert isinstance(transport.output(), CaptionWebsocketOutputTransport)
-    context_in, context_out = attach_persistence(
+    context_in, context_out, reply_binding = attach_persistence(
         user,
         assistant,
-        save_entry,
+        writer,
         emit,
+        key_prefix=key_prefix,
         captions=captions,
         context=context,
         fatal_context_failure=fatal_context_failure,
     )
+    if on_user_turn_started is not None:
+
+        @user.event_handler("on_user_turn_started")
+        async def on_turn_started(_aggregator, _strategy) -> None:
+            on_user_turn_started()
 
     pipeline = Pipeline(
         [
@@ -150,6 +164,7 @@ def build_voice_pipeline(
                 if limit_exceeded
                 else None,
             ),
+            PersistenceGate(lambda: writer.blocked),
             stt,
             WireEvents(urgent=(InterimTranscriptionFrame, TranscriptionFrame)),
             user,
@@ -157,6 +172,7 @@ def build_voice_pipeline(
             llm,
             context_out,
             tts,
+            reply_binding,
             WireEvents(
                 urgent=(
                     BotStartedSpeakingFrame,
@@ -192,11 +208,28 @@ def build_voice_pipeline(
 
     @worker.event_handler("on_pipeline_error")
     async def on_pipeline_error(_worker, frame) -> None:
-        if code := sources.get(id(frame.processor)):
-            await emit(ErrorEvent(code=code, message=_ERROR_MESSAGES[code]))
+        code = sources.get(id(frame.processor))
+        if code is None:
+            return
+        # A failed recognition drops only that utterance: the session keeps
+        # running and the next one is recognized again. When the STT service
+        # gave up for good, the session restarts the run with a fresh one and
+        # reports the failure itself, since this run is about to end.
+        if (
+            code == "stt_failed"
+            and on_stt_unusable is not None
+            and not stt.is_usable
+            and on_stt_unusable()
+        ):
+            return
+        await emit(
+            ErrorEvent(code=code, message=_ERROR_MESSAGES[code], retryable=code == "stt_failed")
+        )
 
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(_transport, _websocket) -> None:
+        if on_disconnected is not None:
+            on_disconnected()
         await worker.cancel(reason="client_disconnected")
 
     return worker

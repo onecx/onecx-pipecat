@@ -1,4 +1,13 @@
-"""Tracks user-turn persistence and assistant reply reconciliation."""
+"""Tracks user-turn persistence, reply checkpoints and assistant reply reconciliation.
+
+Every assistant reply is one durable entry, keyed ``<run prefix>:a<n>``. Only
+complete captions that were written to the client count: each one extends the
+reply's cumulative ``IN_PROGRESS`` checkpoint, and the same delivered text is
+terminalized as ``COMPLETED`` or ``INTERRUPTED``. A reply that delivered no
+caption writes no entry. A caption is bound to its reply in pipeline order:
+the LLM response start is marked right after the LLM, and the first text
+frame of each TTS turn after the TTS binds that turn's ``context_id``.
+"""
 
 from __future__ import annotations
 
@@ -18,10 +27,12 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
 )
 
+from onecx_pipecat.adapters.persistence import PersistenceError
 from onecx_pipecat.models import VoiceEntry, VoiceEntryKind, VoiceEntryStatus
 from onecx_pipecat.pipeline.captions import CaptionLedger
+from onecx_pipecat.pipeline.entries import EntryWriter
 from onecx_pipecat.pipeline.processors import Emit
-from onecx_pipecat.protocol import ErrorEvent, TurnComplete
+from onecx_pipecat.protocol import TurnComplete
 
 if TYPE_CHECKING:
     from pipecat.processors.aggregators.llm_context import LLMContext
@@ -37,11 +48,14 @@ logger = logging.getLogger(__name__)
 
 
 class UserTurn:
-    """Outcome of one user turn's HUMAN save, awaited by its assistant reply."""
+    """One user turn; ``saved`` resolves once its HUMAN entry was queued for writing.
+
+    Its reply's entry is queued only afterwards, which keeps the human entry
+    ahead of the reply in sequence order.
+    """
 
     def __init__(self) -> None:
         self.saved: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        self.failed = False
 
     def settle(self) -> None:
         if not self.saved.done():
@@ -52,11 +66,13 @@ class AssistantReply:
     def __init__(
         self,
         name: str,
+        key: str,
         turn: UserTurn | None,
         anchor: object | None,
         context_messages: list[dict],
     ) -> None:
         self.name = name
+        self.key = key
         self.turn = turn
         self.anchor = anchor
         self.prior_message_ids = frozenset(id(message) for message in context_messages)
@@ -65,19 +81,30 @@ class AssistantReply:
         self.completion = asyncio.Event()
         self.finishing_caption = ""
         self.finishing_spoken = ""
+        # Captions written to the client, in order; the durable text of the reply.
+        self.delivered: list[str] = []
+        self.started = False
+        self.checkpoint_deferred = False
+        self.terminal_submitted = False
+
+    @property
+    def text(self) -> str:
+        return " ".join(self.delivered)
 
 
 class ReplyTracker:
     def __init__(
         self,
-        save: Callable[[VoiceEntry], Awaitable[str]],
+        writer: EntryWriter,
         emit: Emit,
         *,
+        key_prefix: str,
         captions: CaptionLedger,
         context: LLMContext,
         fatal_context_failure: Callable[[Exception], Awaitable[None]],
     ) -> None:
-        self._save = save
+        self._writer = writer
+        self._key_prefix = key_prefix
         self._emit = emit
         self._captions = captions
         self._context = context
@@ -85,6 +112,13 @@ class ReplyTracker:
         self._current: UserTurn | None = None
         self._replies: deque[AssistantReply] = deque()
         self._reply_count = 0
+        self._turn_count = 0
+        # LLM response start frame id -> its reply, until the TTS passes the frame on.
+        self._response_starts: dict[int, AssistantReply] = {}
+        self._tts_reply: AssistantReply | None = None
+        # TTS context id -> reply; captions carry the context id.
+        self._caption_replies: dict[str | None, AssistantReply] = {}
+        self._deferred: set[asyncio.Task[None]] = set()
         self._event_reply: ContextVar[AssistantReply | None] = ContextVar(
             "assistant_reply", default=None
         )
@@ -107,7 +141,13 @@ class ReplyTracker:
         self, turn: UserTurn | None, anchor: object | None, messages: list[dict]
     ) -> AssistantReply:
         self._reply_count += 1
-        return AssistantReply(f"reply-{self._reply_count}", turn, anchor, messages)
+        return AssistantReply(
+            f"reply-{self._reply_count}",
+            f"{self._key_prefix}:a{self._reply_count}",
+            turn,
+            anchor,
+            messages,
+        )
 
     def capture_inference(self, inference_context: LLMContext) -> None:
         messages = inference_context.get_messages()
@@ -142,6 +182,67 @@ class ReplyTracker:
             None,
         )
 
+    # -- binding captions to replies ----------------------------------------
+
+    def on_llm_response_start(self, frame_id: int) -> None:
+        """The LLM started a response: it belongs to the oldest reply not yet started."""
+        reply = next(
+            (
+                reply
+                for reply in self._replies
+                if not reply.started and not reply.claimed and not reply.finished
+            ),
+            None,
+        )
+        if reply is not None:
+            reply.started = True
+            self._response_starts[frame_id] = reply
+
+    def on_tts_response_start(self, frame_id: int) -> None:
+        """The TTS passed a response start on; its text frames follow in order."""
+        self._tts_reply = self._response_starts.pop(frame_id, None)
+
+    def reset_tts_response(self) -> None:
+        self._tts_reply = None
+        self._response_starts.clear()
+
+    def bind_caption_context(self, context_id: str | None) -> None:
+        if context_id not in self._caption_replies and self._tts_reply is not None:
+            self._caption_replies[context_id] = self._tts_reply
+
+    def on_caption_delivered(self, context_id: str | None, text: str) -> None:
+        """A caption reached the client: extend its reply's cumulative checkpoint."""
+        reply = self._caption_replies.get(context_id)
+        text = text.strip()
+        if reply is None or reply.terminal_submitted or not text:
+            return
+        reply.delivered.append(text)
+        if reply.turn is not None and not reply.turn.saved.done():
+            if not reply.checkpoint_deferred:
+                reply.checkpoint_deferred = True
+                task = asyncio.create_task(self._deferred_checkpoint(reply))
+                self._deferred.add(task)
+                task.add_done_callback(self._deferred.discard)
+            return
+        self._checkpoint(reply)
+
+    async def _deferred_checkpoint(self, reply: AssistantReply) -> None:
+        if reply.turn is not None:
+            await reply.turn.saved
+        reply.checkpoint_deferred = False
+        if not reply.terminal_submitted:
+            self._checkpoint(reply)
+
+    def _checkpoint(self, reply: AssistantReply) -> None:
+        self._writer.submit(
+            VoiceEntry(
+                kind=VoiceEntryKind.ASSISTANT,
+                text=reply.text,
+                idempotency_key=reply.key,
+                status=VoiceEntryStatus.IN_PROGRESS,
+            )
+        )
+
     def _discard_claimed_replies(self) -> None:
         while self._replies and (self._replies[0].claimed or self._replies[0].finished):
             self._replies.popleft()
@@ -168,10 +269,17 @@ class ReplyTracker:
         try:
             await self.wait_for_reconciliation()
             await self._downstream().wait_for_prior_saves(turn)
-            await self._save(VoiceEntry(kind=VoiceEntryKind.HUMAN, text=text))
-        except Exception as exc:  # noqa: BLE001 - reported as a typed error, no fabricated history
-            turn.failed = True
-            await self._emit(ErrorEvent(code="persistence_failed", message=f"human entry: {exc}"))
+            self._turn_count += 1
+            # Durability, retries and failure reporting are the writer's job.
+            self._writer.submit(
+                VoiceEntry(
+                    kind=VoiceEntryKind.HUMAN,
+                    text=text,
+                    idempotency_key=f"{self._key_prefix}:u{self._turn_count}",
+                )
+            )
+        except Exception:  # noqa: BLE001 - no fabricated history
+            logger.exception("Could not queue the human entry")
         finally:
             turn.settle()
 
@@ -181,31 +289,36 @@ class ReplyTracker:
             self._replies.append(reply)
             self._downstream().track_completion(reply.completion, reply.turn, reply.name)
 
-    async def _save_assistant(
-        self, turn: UserTurn | None, text: str, status: VoiceEntryStatus
-    ) -> None:
-        if turn is not None:
-            await turn.saved
-        if (turn is not None and turn.failed) or not text:
-            return
-        try:
-            entry_id = await self._save(
-                VoiceEntry(kind=VoiceEntryKind.ASSISTANT, text=text, status=status)
+    async def _submit_terminal(
+        self, reply: AssistantReply, status: VoiceEntryStatus
+    ) -> asyncio.Future[None] | None:
+        if reply.turn is not None:
+            await reply.turn.saved
+        if reply.terminal_submitted or not reply.delivered:
+            return None
+        reply.terminal_submitted = True
+        return self._writer.submit(
+            VoiceEntry(
+                kind=VoiceEntryKind.ASSISTANT,
+                text=reply.text,
+                idempotency_key=reply.key,
+                status=status,
             )
-        except Exception as exc:  # noqa: BLE001
-            await self._emit(
-                ErrorEvent(code="persistence_failed", message=f"assistant entry: {exc}")
-            )
-            return
-        await self._emit(TurnComplete(entry_id=entry_id))
+        )
 
-    async def _persist_reply(
-        self, reply: AssistantReply, text: str, status: VoiceEntryStatus
-    ) -> None:
+    async def _persist_reply(self, reply: AssistantReply, status: VoiceEntryStatus) -> None:
+        """Queue the reply's terminal write; ``turn_complete`` follows once it is durable."""
         try:
-            await self._save_assistant(reply.turn, text, status)
+            written = await self._submit_terminal(reply, status)
         finally:
             reply.completion.set()
+        if written is None:
+            return
+        try:
+            await written
+        except PersistenceError:
+            return  # reported by the writer; no acknowledgement without a durable entry
+        await self._emit(TurnComplete(entry_id=reply.key))
 
     async def before_assistant_frame(
         self, aggregator: LLMAssistantAggregator, frame: Frame
@@ -261,9 +374,9 @@ class ReplyTracker:
                         anchor=reply.anchor,
                         prior_message_ids=reply.prior_message_ids,
                     )
-                if shown:
+                if reply.delivered:
                     self._downstream().save_interrupted(
-                        self._persist_reply(reply, shown, VoiceEntryStatus.INTERRUPTED),
+                        self._persist_reply(reply, VoiceEntryStatus.INTERRUPTED),
                         reply.turn,
                         reply.name,
                     )
@@ -272,9 +385,9 @@ class ReplyTracker:
                 self._discard_claimed_replies()
         except Exception as exc:  # noqa: BLE001 - the session must not infer from stale context
             logger.exception("Could not reconcile interrupted assistant context")
-            if reply is not None and shown and not reply.completion.is_set():
+            if reply is not None and reply.delivered and not reply.completion.is_set():
                 self._downstream().save_interrupted(
-                    self._persist_reply(reply, shown, VoiceEntryStatus.INTERRUPTED),
+                    self._persist_reply(reply, VoiceEntryStatus.INTERRUPTED),
                     reply.turn,
                     reply.name,
                 )
@@ -297,7 +410,7 @@ class ReplyTracker:
         reply.claimed = True
         if task := asyncio.current_task():
             self._downstream().track_save(task, reply.turn, reply.name)
-        await self._persist_reply(reply, message.content.strip(), VoiceEntryStatus.COMPLETED)
+        await self._persist_reply(reply, VoiceEntryStatus.COMPLETED)
         self._discard_claimed_replies()
 
     def begin_reconciliation(self, frame_id: int) -> None:

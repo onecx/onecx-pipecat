@@ -132,7 +132,7 @@ def test_stt_failure_is_reported_without_closing_and_next_turn_works(monkeypatch
         end_session(ws)
 
 
-def test_assistant_save_failure_has_no_completion_and_next_turn_works():
+def test_assistant_save_failure_is_retried_before_completion_and_next_turn_works():
     persistence = FakePersistence(fail_assistant=True)
     container = fake_container(token="t-1")
     container.persistence = persistence  # type: ignore[assignment]
@@ -150,10 +150,15 @@ def test_assistant_save_failure_has_no_completion_and_next_turn_works():
         _speak(ws)
         first = _until_bounded(ws, "error")
         assert first[-1]["code"] == "persistence_failed"
+        assert first[-1]["retryable"] is True
         assert not any(event["kind"] == "turn_complete" for event in first)
         assert not any(event["kind"] == "session_closed" for event in first)
 
         persistence.fail_assistant = False
+        # The retried write lands: the turn is acknowledged and persistence restored.
+        seen: set[str] = set()
+        while not {"turn_complete", "capability_restored"} <= seen:
+            seen.add(_receive_json_bounded(ws)["kind"])
         _speak(ws)
         second = _until_bounded(ws, "turn_complete")
         assert any(event["kind"] == "assistant_text" for event in second)
@@ -335,11 +340,11 @@ def test_stop_closes_after_a_hung_assistant_save_times_out(monkeypatch):
     entered = threading.Event()
 
     class HungPersistence(FakePersistence):
-        async def append(self, session_id, entry, **kwargs):
+        async def put_entry(self, chat_id, entry, **kwargs):
             if entry.kind is VoiceEntryKind.ASSISTANT:
                 entered.set()
                 await asyncio.Future()
-            return await super().append(session_id, entry, **kwargs)
+            return await super().put_entry(chat_id, entry, **kwargs)
 
     class LongTTS(InMemoryTTS):
         async def run_tts(self, text: str, context_id: str):
@@ -351,6 +356,7 @@ def test_stop_closes_after_a_hung_assistant_save_times_out(monkeypatch):
             )
 
     container = fake_container(token="t-1")
+    container.settings.persistence.drain_timeout_secs = 0.05
     container.persistence = HungPersistence()  # type: ignore[assignment]
     monkeypatch.setattr(session_module, "build_llm", lambda *args: InMemoryLLM(reply="visible"))
     monkeypatch.setattr(

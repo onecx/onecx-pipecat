@@ -15,7 +15,11 @@ def _persistence(handler, service_auth: httpx.Auth | None = None) -> HttpChatPer
     return adapter
 
 
-async def test_saves_a_human_entry_as_a_user_message():
+def _entry(kind=VoiceEntryKind.ASSISTANT, text="x", key="k", status=VoiceEntryStatus.COMPLETED):
+    return VoiceEntry(kind=kind, text=text, idempotency_key=key, status=status)
+
+
+async def test_puts_a_human_entry_with_its_author():
     seen = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -23,46 +27,49 @@ async def test_saves_a_human_entry_as_a_user_message():
         seen["method"] = request.method
         seen["token"] = request.headers["apm-principal-token"]
         seen["body"] = json.loads(request.content)
-        return httpx.Response(201, headers={"Location": "http://chat/x/messages/m-9"})
+        return httpx.Response(204)
 
-    entry_id = await _persistence(handler).append(
+    await _persistence(handler).put_entry(
         "c 1",
-        VoiceEntry(kind=VoiceEntryKind.HUMAN, text="hello", agent_config_version="config-v2"),
+        VoiceEntry(
+            kind=VoiceEntryKind.HUMAN,
+            text="hello",
+            idempotency_key="voice:s:r1:u1",
+            agent_config_version="config-v2",
+        ),
         apm_principal_token="tok",
         user_id="user-1",
     )
-    assert entry_id == "m-9"
-    assert seen["url"] == "http://chat/internal/chats/c%201/messages"
-    assert seen["method"] == "POST"
+    assert seen["url"] == "http://chat/internal/chats/c%201/conversation-entries"
+    assert seen["method"] == "PUT"
     assert seen["token"] == "tok"
     assert seen["body"] == {
+        "idempotencyKey": "voice:s:r1:u1",
         "type": "HUMAN",
+        "status": "COMPLETED",
         "text": "hello",
-        "userId": "user-1",
-        "skipAIProcessing": True,
         "agentConfigVersion": "config-v2",
+        "userId": "user-1",
     }
 
 
-async def test_saves_an_interrupted_assistant_entry_as_the_spoken_text():
+async def test_puts_an_assistant_checkpoint_without_author_or_empty_version():
     seen = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen["body"] = json.loads(request.content)
-        return httpx.Response(201, json={"id": "m-2", "type": "ASSISTANT"})
+        return httpx.Response(204)
 
-    entry = VoiceEntry(
-        kind=VoiceEntryKind.ASSISTANT,
-        text="Sentence 1.",
-        status=VoiceEntryStatus.INTERRUPTED,
-        agent_config_version="config-v1",
+    await _persistence(handler).put_entry(
+        "c",
+        _entry(text="Sentence 1.", key="a1", status=VoiceEntryStatus.IN_PROGRESS),
+        user_id="user-1",
     )
-    assert await _persistence(handler).append("c", entry) == "m-2"
     assert seen["body"] == {
+        "idempotencyKey": "a1",
         "type": "ASSISTANT",
+        "status": "IN_PROGRESS",
         "text": "Sentence 1.",
-        "skipAIProcessing": True,
-        "agentConfigVersion": "config-v1",
     }
 
 
@@ -76,40 +83,161 @@ async def test_requests_carry_the_service_auth():
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request.headers.get("authorization"))
-        return (
-            httpx.Response(201, json={"id": "m"})
-            if request.method == "POST"
-            else httpx.Response(200, json=[])
-        )
+        return httpx.Response(204) if request.method == "PUT" else httpx.Response(200, json=[])
 
     adapter = _persistence(handler, Bearer())
-    await adapter.append("c", VoiceEntry(kind=VoiceEntryKind.ASSISTANT, text="x"))
+    await adapter.put_entry("c", _entry())
     await adapter.history("c")
-    assert seen == ["Bearer svc", "Bearer svc"]
+    await adapter.replay("c")
+    await adapter.open_entries("c")
+    assert seen == ["Bearer svc"] * 4
 
 
 @pytest.mark.parametrize(
-    "response", [httpx.Response(404), httpx.Response(500), httpx.Response(201)]
+    ("response", "retryable", "code"),
+    [
+        (httpx.Response(500), True, ""),
+        (httpx.Response(503), True, ""),
+        (httpx.Response(429), True, ""),
+        (httpx.Response(401), True, ""),
+        (httpx.Response(404), False, ""),
+        (httpx.Response(400, json={"errorCode": "INVALID_STATE"}), False, "INVALID_STATE"),
+        (
+            httpx.Response(400, json={"errorCode": "IDEMPOTENCY_CONFLICT"}),
+            False,
+            "IDEMPOTENCY_CONFLICT",
+        ),
+    ],
 )
-async def test_save_failures_raise(response):
-    with pytest.raises(PersistenceError):
-        await _persistence(lambda request: response).append(
-            "c", VoiceEntry(kind=VoiceEntryKind.HUMAN, text="x"), user_id="u"
-        )
+async def test_put_failures_are_classified(response, retryable, code):
+    with pytest.raises(PersistenceError) as raised:
+        await _persistence(lambda request: response).put_entry("c", _entry(), user_id="u")
+    assert raised.value.retryable is retryable
+    assert raised.value.code == code
+    assert raised.value.already_terminal is (code == "INVALID_STATE")
 
 
-async def test_save_transport_error_raises():
+async def test_put_transport_error_is_retryable():
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("down")
 
-    with pytest.raises(PersistenceError):
-        await _persistence(handler).append("c", VoiceEntry(kind=VoiceEntryKind.HUMAN, text="x"))
+    with pytest.raises(PersistenceError) as raised:
+        await _persistence(handler).put_entry("c", _entry())
+    assert raised.value.retryable
 
 
 async def test_non_chat_entry_kinds_are_rejected():
-    adapter = _persistence(lambda request: httpx.Response(201, json={"id": "m"}))
+    adapter = _persistence(lambda request: httpx.Response(204))
+    with pytest.raises(PersistenceError) as raised:
+        await adapter.put_entry("c", _entry(kind=VoiceEntryKind.TOOL_RESULT))
+    assert not raised.value.retryable
+
+
+async def test_replay_returns_terminal_entries_in_sequence_order():
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "idempotencyKey": "b",
+                    "type": "ASSISTANT",
+                    "text": "second",
+                    "status": "INTERRUPTED",
+                    "sequenceNumber": 2,
+                },
+                {
+                    "idempotencyKey": "a",
+                    "type": "HUMAN",
+                    "text": "first",
+                    "status": "COMPLETED",
+                    "sequenceNumber": 1,
+                },
+                {
+                    "idempotencyKey": "c",
+                    "type": "HUMAN",
+                    "text": " ",
+                    "status": "COMPLETED",
+                    "sequenceNumber": 3,
+                },
+                {
+                    "idempotencyKey": "d",
+                    "type": "HUMAN",
+                    "text": "third",
+                    "status": "COMPLETED",
+                    "sequenceNumber": 4,
+                },
+            ],
+        )
+
+    adapter = _persistence(handler)
+    assert await adapter.replay("c") == [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "second"},
+        {"role": "user", "content": "third"},
+    ]
+    assert seen["url"] == "http://chat/internal/chats/c/conversation-entries"
+    assert await adapter.replay("c", limit=1) == [{"role": "user", "content": "third"}]
+
+
+async def test_open_entries_asks_for_in_progress_checkpoints_by_age():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(dict(request.url.params))
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "idempotencyKey": "voice:s:r1:a1",
+                    "type": "ASSISTANT",
+                    "text": "Hel",
+                    "status": "IN_PROGRESS",
+                    "sequenceNumber": 7,
+                    "agentConfigVersion": "v3",
+                }
+            ],
+        )
+
+    adapter = _persistence(handler)
+    [entry] = await adapter.open_entries("c")
+    assert (entry.idempotency_key, entry.text, entry.status, entry.sequence) == (
+        "voice:s:r1:a1",
+        "Hel",
+        VoiceEntryStatus.IN_PROGRESS,
+        7,
+    )
+    assert entry.agent_config_version == "v3"
+    await adapter.open_entries("c", older_than_secs=3660.2)
+    assert seen == [
+        {"status": "IN_PROGRESS"},
+        {"status": "IN_PROGRESS", "modifiedBeforeSecs": "3661"},
+    ]
+
+
+async def test_open_entries_ignore_terminal_entries_of_a_service_without_the_filter():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {"idempotencyKey": "a", "type": "ASSISTANT", "text": "x", "status": "COMPLETED"},
+                {"idempotencyKey": "b", "type": "ASSISTANT", "text": "y", "status": "IN_PROGRESS"},
+            ],
+        )
+
+    entries = await _persistence(handler).open_entries("c")
+    assert [e.idempotency_key for e in entries] == ["b"]
+
+
+@pytest.mark.parametrize(
+    "response",
+    [httpx.Response(404), httpx.Response(200, json={}), httpx.Response(200, json=[{"x": 1}])],
+)
+async def test_entry_reads_fail_closed(response):
     with pytest.raises(PersistenceError):
-        await adapter.append("c", VoiceEntry(kind=VoiceEntryKind.TOOL_RESULT, text="x"))
+        await _persistence(lambda request: response).replay("c")
 
 
 async def test_history_orders_filters_and_truncates():
@@ -161,12 +289,72 @@ async def test_history_failures_raise(response):
         await _persistence(lambda request: response).history("c")
 
 
-async def test_in_memory_history_maps_visible_human_and_assistant_entries():
+async def test_in_memory_history_maps_terminal_human_and_assistant_entries():
     store = InMemoryPersistence()
-    await store.append("c", VoiceEntry(kind=VoiceEntryKind.HUMAN, text="hi"))
-    await store.append("c", VoiceEntry(kind=VoiceEntryKind.TOOL_RESULT, text="skip"))
-    await store.append("c", VoiceEntry(kind=VoiceEntryKind.ASSISTANT, text="yo"))
-    assert await store.history("c") == [
-        {"role": "user", "content": "hi"},
-        {"role": "assistant", "content": "yo"},
+    await store.put_entry("c", _entry(kind=VoiceEntryKind.HUMAN, text="hi", key="h"))
+    await store.put_entry("c", _entry(text="yo", key="a"))
+    await store.put_entry("c", _entry(text="still", key="b", status=VoiceEntryStatus.IN_PROGRESS))
+    with pytest.raises(PersistenceError):
+        await store.put_entry("c", _entry(kind=VoiceEntryKind.TOOL_RESULT, key="t"))
+    expected = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]
+    assert await store.history("c") == expected
+    assert await store.replay("c") == expected
+
+
+async def test_in_memory_store_follows_the_chat_service_write_rules():
+    store = InMemoryPersistence()
+    checkpoint = VoiceEntryStatus.IN_PROGRESS
+    await store.put_entry("c", _entry(kind=VoiceEntryKind.HUMAN, text="q", key="h"))
+    await store.put_entry("c", _entry(text="Hel", key="a", status=checkpoint))
+    # Sequence numbers are allocated on the first write and never change.
+    await store.put_entry("c", _entry(text="Hello", key="a", status=checkpoint))
+    assert [(e.idempotency_key, e.sequence) for e in store.chat_entries("c")] == [
+        ("h", 1),
+        ("a", 2),
     ]
+    # Checkpoint text only grows.
+    with pytest.raises(PersistenceError) as raised:
+        await store.put_entry("c", _entry(text="Help", key="a", status=checkpoint))
+    assert raised.value.code == "IDEMPOTENCY_CONFLICT"
+    # The kind never changes.
+    with pytest.raises(PersistenceError):
+        await store.put_entry("c", _entry(kind=VoiceEntryKind.HUMAN, text="Hello", key="a"))
+    await store.put_entry("c", _entry(text="Hello world", key="a"))
+    # An identical retry is a no-op; any other change of a terminal entry is rejected.
+    await store.put_entry("c", _entry(text="Hello world", key="a"))
+    with pytest.raises(PersistenceError) as raised:
+        await store.put_entry(
+            "c", _entry(text="Hello world", key="a", status=VoiceEntryStatus.INTERRUPTED)
+        )
+    assert raised.value.already_terminal
+    assert [e.status for e in store.chat_entries("c")] == [
+        VoiceEntryStatus.COMPLETED,
+        VoiceEntryStatus.COMPLETED,
+    ]
+
+
+async def test_in_memory_store_keeps_a_recorded_config_version():
+    store = InMemoryPersistence()
+    checkpoint = VoiceEntryStatus.IN_PROGRESS
+    await store.put_entry("c", _entry(text="a", key="k", status=checkpoint))
+    entry = VoiceEntry(
+        kind=VoiceEntryKind.ASSISTANT,
+        text="ab",
+        idempotency_key="k",
+        status=checkpoint,
+        agent_config_version="v1",
+    )
+    await store.put_entry("c", entry)
+    with pytest.raises(PersistenceError) as raised:
+        await store.put_entry(
+            "c", entry.model_copy(update={"text": "abc", "agent_config_version": "v2"})
+        )
+    assert raised.value.code == "IDEMPOTENCY_CONFLICT"
+
+
+async def test_in_memory_open_entries_filter_by_age():
+    store = InMemoryPersistence()
+    await store.put_entry("c", _entry(text="open", key="a", status=VoiceEntryStatus.IN_PROGRESS))
+    await store.put_entry("c", _entry(text="done", key="b"))
+    assert [e.idempotency_key for e in await store.open_entries("c")] == ["a"]
+    assert await store.open_entries("c", older_than_secs=60) == []

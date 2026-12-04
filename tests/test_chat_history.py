@@ -56,7 +56,13 @@ def test_chat_history_seeds_the_llm_context_and_turns_are_saved_to_the_chat(monk
     assert [m["role"] for m in messages[:3]] == ["system", "user", "assistant"]
     assert [m["content"] for m in messages[1:3]] == ["earlier question", "earlier answer"]
     assert messages[-1] == {"role": "user", "content": "in-memory transcript"}
-    assert persistence.appended_with == [("chat-1", "t-1", "user-1")] * 2
+    # Every write (human entry, reply checkpoint, completed reply) goes to the
+    # anchored chat as the user.
+    assert set(persistence.appended_with) == {("chat-1", "t-1", "user-1")}
+    assert [(e.kind.value, e.status.value) for e in persistence.entries] == [
+        ("HUMAN", "COMPLETED"),
+        ("ASSISTANT", "COMPLETED"),
+    ]
 
 
 async def test_history_is_limited_by_the_configured_maximum():
