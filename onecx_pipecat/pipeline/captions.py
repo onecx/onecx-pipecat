@@ -12,6 +12,7 @@ receipt or render acknowledgement.
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from pipecat.frames.frames import (
@@ -49,6 +50,8 @@ class CaptionLedger:
         self._pending: deque[tuple[str | None, str]] = deque()
         self._interrupted: deque[tuple[int | None, str]] = deque()
         self.settled = _CaptionsSettled(self)
+        # Told about every caption that was written to the client; checkpoints hang here.
+        self.on_delivered: Callable[[str | None, str], None] | None = None
 
     def take_interrupted(self, frame_id: int | None = None) -> str:
         """Consume a snapshot, optionally matching the interruption that created it."""
@@ -61,6 +64,8 @@ class CaptionLedger:
     def record(self, context_id: str | None, text: str) -> None:
         """A caption was successfully sent to the client transport."""
         self._pending.append((context_id, text))
+        if self.on_delivered is not None:
+            self.on_delivered(context_id, text)
 
     def interrupt(self, frame_id: int | None = None) -> None:
         """Snapshot the captions of every reply still playing."""

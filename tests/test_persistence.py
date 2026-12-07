@@ -2,7 +2,11 @@ import asyncio
 from types import SimpleNamespace
 
 import pytest
-from pipecat.frames.frames import InterruptionFrame, LLMFullResponseEndFrame
+from pipecat.frames.frames import (
+    InterruptionFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+)
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
@@ -11,6 +15,7 @@ from onecx_pipecat.models import VoiceEntryKind, VoiceEntryStatus
 from onecx_pipecat.pipeline import persistence as persistence_module
 from onecx_pipecat.pipeline import replies as replies_module
 from onecx_pipecat.pipeline.captions import CaptionLedger
+from onecx_pipecat.pipeline.entries import EntryWriter
 from onecx_pipecat.pipeline.persistence import attach_persistence
 from onecx_pipecat.pipeline.replies import ReplyTracker, _replace_reply
 from tests.fakes import FakePersistence
@@ -36,29 +41,53 @@ class _Harness:
     def __init__(self, store: FakePersistence) -> None:
         self.user, self.assistant = _Aggregator(), _Aggregator()
         self.emitted: list = []
+        self.fatal: list = []
         self.store = store
         self.captions = CaptionLedger()
         self.context = LLMContext(messages=[{"role": "system", "content": "prompt"}])
+        self._contexts = 0
 
         async def emit(event) -> None:
             self.emitted.append(event)
 
-        async def save(entry) -> str:
-            return await store.append("s1", entry)
+        async def write(entry) -> None:
+            await store.put_entry("s1", entry)
+
+        async def on_fatal(failure) -> None:
+            self.fatal.append(failure)
 
         async def fatal_context_failure(failure: Exception) -> None:
             raise failure
 
-        self.context_sync, _ = attach_persistence(
+        self.writer = EntryWriter(
+            write, retry_initial_secs=0.01, retry_max_secs=0.02, on_fatal=on_fatal
+        )
+        self.writer.emit = emit
+        self.context_sync, _, _ = attach_persistence(
             self.user,
             self.assistant,
-            save,
+            self.writer,
             emit,
+            key_prefix="r1",
             captions=self.captions,
             context=self.context,
             fatal_context_failure=fatal_context_failure,
         )
         self.tracker: ReplyTracker = self.user.handlers["on_user_turn_started"].__self__
+
+    def start_response(self) -> str:
+        """The LLM and TTS start the next reply's response; returns its caption context id."""
+        start = LLMFullResponseStartFrame()
+        self.tracker.on_llm_response_start(start.id)
+        self.tracker.on_tts_response_start(start.id)
+        self._contexts += 1
+        context_id = f"ctx-{self._contexts}"
+        self.tracker.bind_caption_context(context_id)
+        return context_id
+
+    def deliver(self, context_id: str, *captions: str) -> None:
+        for caption in captions:
+            self.captions.record(context_id, caption)
 
     async def user_said(self, content) -> None:
         await self.user.handlers["on_user_turn_started"](None, None)
@@ -66,8 +95,15 @@ class _Harness:
             None, None, SimpleNamespace(content=content)
         )
 
-    async def assistant_said(self, content: str, interrupted: bool = False) -> None:
+    async def assistant_said(
+        self, content: str, interrupted: bool = False, captions: tuple[str, ...] | None = None
+    ) -> None:
+        """One reply; its captions (by default the content) reach the client first."""
         await self.assistant.handlers["on_assistant_turn_started"](None)
+        context_id = self.start_response()
+        if captions is None:
+            captions = (content,) if content.strip() else ()
+        self.deliver(context_id, *captions)
         if interrupted:
             frame = InterruptionFrame()
             self.captions.interrupt(frame.id)
@@ -77,13 +113,18 @@ class _Harness:
                 self.context.add_message({"role": "assistant", "content": content})
             await self.assistant.handlers["on_after_process_frame"](self.assistant, frame)
             await self.context_sync.wait_for_saves()
+            await self.writer.drain(1)
             return
         if content:
             # The aggregator adds the spoken text to the context before the event.
             self.context.add_message({"role": "assistant", "content": content})
-        await self.assistant.handlers["on_assistant_turn_stopped"](
-            None, SimpleNamespace(content=content, interrupted=interrupted)
+        # Pipecat runs event handlers in their own task.
+        await asyncio.create_task(
+            self.assistant.handlers["on_assistant_turn_stopped"](
+                None, SimpleNamespace(content=content, interrupted=interrupted)
+            )
         )
+        await self.writer.drain(1)
 
 
 async def test_completed_turn_persists_human_then_assistant_and_acknowledges():
@@ -94,13 +135,66 @@ async def test_completed_turn_persists_human_then_assistant_and_acknowledges():
         (VoiceEntryKind.HUMAN, "hello", VoiceEntryStatus.COMPLETED),
         (VoiceEntryKind.ASSISTANT, "hi there", VoiceEntryStatus.COMPLETED),
     ]
-    assert [(e.kind, e.entry_id) for e in h.emitted] == [("turn_complete", "s1:2")]
+    assert [(e.kind, e.entry_id) for e in h.emitted] == [("turn_complete", "r1:a1")]
+
+
+async def test_delivered_captions_are_checkpointed_cumulatively_then_completed():
+    h = _Harness(FakePersistence())
+    await h.user_said("hello")
+    await h.assistant.handlers["on_assistant_turn_started"](None)
+    context_id = h.start_response()
+    for caption in ("One.", "Two."):
+        h.deliver(context_id, caption)
+        await h.writer.drain(1)
+    assert h.writer.open_entries["r1:a1"].text == "One. Two."
+    h.context.add_message({"role": "assistant", "content": "One. Two."})
+    await asyncio.create_task(
+        h.assistant.handlers["on_assistant_turn_stopped"](
+            None, SimpleNamespace(content="One. Two.", interrupted=False)
+        )
+    )
+    assert [(w.idempotency_key, w.text, w.status) for w in h.store.writes] == [
+        ("r1:u1", "hello", VoiceEntryStatus.COMPLETED),
+        ("r1:a1", "One.", VoiceEntryStatus.IN_PROGRESS),
+        ("r1:a1", "One. Two.", VoiceEntryStatus.IN_PROGRESS),
+        ("r1:a1", "One. Two.", VoiceEntryStatus.COMPLETED),
+    ]
+    assert h.writer.open_entries == {}
+
+
+async def test_the_completed_entry_holds_the_delivered_captions_not_the_aggregated_text():
+    h = _Harness(FakePersistence())
+    await h.user_said("hello")
+    # The aggregator saw more text than reached the client (a caption write failed).
+    await h.assistant_said("One. Two.", captions=("One.",))
+    assert (h.store.entries[-1].text, h.store.entries[-1].status) == (
+        "One.",
+        VoiceEntryStatus.COMPLETED,
+    )
+
+
+async def test_a_reply_without_delivered_captions_writes_no_entry():
+    h = _Harness(FakePersistence())
+    await h.user_said("hello")
+    await h.assistant_said("never shown", captions=())
+    await h.assistant_said("never shown either", interrupted=True, captions=())
+    assert [e.kind for e in h.store.entries] == [VoiceEntryKind.HUMAN]
+    assert h.emitted == []
+
+
+async def test_a_checkpoint_waits_for_its_human_entry():
+    h = _Harness(FakePersistence(human_delay=0.05))
+    turn = asyncio.create_task(h.user_said("hello"))
+    await asyncio.sleep(0)
+    await h.assistant_said("early", captions=("early",))
+    await turn
+    await h.writer.drain(1)
+    assert [e.kind for e in h.store.entries] == [VoiceEntryKind.HUMAN, VoiceEntryKind.ASSISTANT]
 
 
 async def test_interrupted_assistant_turn_is_persisted_as_interrupted():
     h = _Harness(FakePersistence())
     await h.user_said("hello")
-    h.captions.record("reply-1", "partial")
     await h.assistant_said("partial", interrupted=True)
     assert (h.store.entries[-1].text, h.store.entries[-1].status) == (
         "partial",
@@ -113,9 +207,7 @@ async def test_interrupted_assistant_turn_is_persisted_as_interrupted():
 async def test_interrupted_turn_keeps_the_shown_text_not_only_the_spoken(spoken):
     h = _Harness(FakePersistence())
     await h.user_said("hello")
-    for caption in ("Sentence 1.", "Sentence 2."):
-        h.captions.record("reply-1", caption)
-    await h.assistant_said(spoken, interrupted=True)
+    await h.assistant_said(spoken, interrupted=True, captions=("Sentence 1.", "Sentence 2."))
     shown = "Sentence 1. Sentence 2."
     assert (h.store.entries[-1].text, h.store.entries[-1].status) == (
         shown,
@@ -206,25 +298,55 @@ async def test_blank_turns_stay_ephemeral():
     assert h.emitted == []
 
 
-async def test_human_persistence_failure_does_not_skip_the_next_turn_after_llm_error():
+async def test_a_failed_human_write_blocks_then_is_retried_and_restored():
     store = FakePersistence(fail_human=True)
     h = _Harness(store)
     await h.user_said("hello")
-    # The failed LLM turn has no assistant-stopped event to consume the failure.
-    assert [(e.kind, e.code) for e in h.emitted] == [("error", "persistence_failed")]
+    await asyncio.sleep(0.05)
+    assert h.writer.blocked
+    assert [(e.kind, e.code, e.retryable) for e in h.emitted] == [
+        ("error", "persistence_failed", True)
+    ]
     store.fail_human = False
+    assert await h.writer.drain(1)
+    assert not h.writer.blocked
     await h.user_said("again")
     await h.assistant_said("answer 2")
-    assert [e.kind for e in store.entries] == [VoiceEntryKind.HUMAN, VoiceEntryKind.ASSISTANT]
-    assert [e.kind for e in h.emitted].count("turn_complete") == 1
+    assert [(e.kind, e.text) for e in store.entries] == [
+        (VoiceEntryKind.HUMAN, "hello"),
+        (VoiceEntryKind.HUMAN, "again"),
+        (VoiceEntryKind.ASSISTANT, "answer 2"),
+    ]
+    assert [e.kind for e in h.emitted] == [
+        "error",
+        "capability_restored",
+        "turn_complete",
+    ]
 
 
-async def test_assistant_persistence_failure_emits_error_without_turn_complete():
-    h = _Harness(FakePersistence(fail_assistant=True))
+async def test_turn_complete_waits_until_a_retried_assistant_write_landed():
+    store = FakePersistence(fail_assistant=True)
+    h = _Harness(store)
+    await h.user_said("hello")
+    reply = asyncio.create_task(h.assistant_said("answer"))
+    await asyncio.sleep(0.05)
+    assert [e.kind for e in h.emitted] == ["error"]
+    assert [e.kind for e in store.entries] == [VoiceEntryKind.HUMAN]
+    store.fail_assistant = False
+    await asyncio.wait_for(reply, 1)
+    assert [e.kind for e in h.emitted] == ["error", "capability_restored", "turn_complete"]
+    assert store.entries[-1].status is VoiceEntryStatus.COMPLETED
+
+
+async def test_a_permanent_assistant_write_failure_is_fatal_without_turn_complete():
+    h = _Harness(FakePersistence(fail_assistant=True, retryable=False))
     await h.user_said("hello")
     await h.assistant_said("answer")
     assert [e.kind for e in h.store.entries] == [VoiceEntryKind.HUMAN]
-    assert [(e.kind, e.code) for e in h.emitted] == [("error", "persistence_failed")]
+    assert [(e.kind, e.code, e.retryable) for e in h.emitted] == [
+        ("error", "persistence_failed", False)
+    ]
+    assert len(h.fatal) == 1
 
 
 async def test_reply_end_binds_to_the_oldest_unfinished_reply():
@@ -234,6 +356,8 @@ async def test_reply_end_binds_to_the_oldest_unfinished_reply():
     (first,) = h.tracker._replies
     h.tracker.capture_followup(h.context)
     second = h.tracker._replies[-1]
+    # The first response start belongs to the oldest reply that has not started.
+    h.deliver(h.start_response(), "first response")
 
     frame = LLMFullResponseEndFrame()
     await h.tracker.before_assistant_frame(h.assistant, frame)
@@ -244,14 +368,16 @@ async def test_reply_end_binds_to_the_oldest_unfinished_reply():
     )
     assert first.claimed
     assert not second.claimed
+    await h.writer.drain(1)
     assert h.store.entries[-1].text == "first response"
+    assert h.store.entries[-1].idempotency_key == first.key
 
 
 async def test_reconciliation_failure_always_releases_waiters(monkeypatch):
     h = _Harness(FakePersistence())
     await h.user_said("hello")
     h.tracker.capture_inference(h.context)
-    h.captions.record("reply-1", "visible")
+    h.deliver(h.start_response(), "visible")
     frame = InterruptionFrame()
     h.captions.interrupt(frame.id)
     h.tracker.begin_reconciliation(frame.id)

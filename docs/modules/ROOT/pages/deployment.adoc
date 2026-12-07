@@ -466,14 +466,22 @@ ends with `token_expired` (close code `1008`) unless chat-ui sent a
 `ONECX_PIPELINE__MAX_SESSION_DURATION_SECS` with `session_max_duration`.
 
 .Replicas and sticky sessions
-Sticky sessions are not required. A session lives in memory of the pod that
-accepted the WebSocket, and the connection stays on that pod for as long as it
-lives (a TCP/WebSocket connection is never moved by a Service or an ingress).
-The service keeps no session state in a shared store, and every new connection
-starts with `start_session`, which carries the tokens and the chat id. More
-than one replica is therefore fine: a new connection can land on any pod. A
-restart, rolling update or scale-down of a pod ends the sessions on it, and
-the client has to start a new session.
+A session lives in memory of the pod that accepted it, and a connection stays
+on that pod for as long as it lives (a TCP/WebSocket connection is never moved
+by a Service or an ingress). The durable conversation state is in onecx-chat-svc,
+but the session registry is process-local:
+
+* `start_session` works on any pod: it carries the tokens and the chat id.
+* `resume_session` must reach the pod that holds the disconnected session. With
+one replica that is always the case. With more replicas, route a client's
+reconnects to the same pod (session affinity on the ingress, for example a
+cookie-based affinity in ingress-nginx), or a resume that lands elsewhere fails
+with `session_not_found` and the client has to start a new session.
+
+A restart, rolling update or scale-down of a pod ends the sessions on it. Their
+open reply checkpoints are interrupted later, when a session on the same chat
+starts after `ONECX_PIPELINE__MAX_SESSION_DURATION_SECS` +
+`ONECX_VOICE__RESUME_GRACE_SECS` have passed.
 
 .Verify
 [source,bash]

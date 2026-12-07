@@ -29,6 +29,9 @@ class McpToolResult:
     ok: bool
     value: Any = None
     error: str = ""
+    # True when the call failed at the MCP server (unreachable, tool error), as
+    # opposed to being refused by the session's tool policy.
+    unavailable: bool = False
 
 
 @dataclass

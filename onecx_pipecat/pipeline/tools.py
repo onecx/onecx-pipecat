@@ -98,6 +98,24 @@ def mcp_function_schemas(
     return schemas, bindings
 
 
+def degraded_tool_result(tool_name: str, reason: str) -> dict[str, Any]:
+    """The one structured continuation the LLM gets for a failed MCP call.
+
+    The call is not retried; the model is told to go on without the tool.
+    """
+    return {
+        "error": {
+            "code": "tool_unavailable",
+            "tool": tool_name,
+            "message": reason or "the tool is unavailable",
+            "retryable": False,
+        },
+        "instruction": (
+            "Continue without this tool and tell the user that it is currently unavailable."
+        ),
+    }
+
+
 def register_mcp_tools(
     llm: LLMService, invoker: ToolInvoker, tools: list[AgentToolSnapshot]
 ) -> list[FunctionSchema]:
@@ -109,6 +127,8 @@ def register_mcp_tools(
             result = await invoker.invoke_tool(server_name, tool_name, dict(params.arguments))
             if result.ok:
                 await params.result_callback({"result": result.value})
+            elif result.unavailable:
+                await params.result_callback(degraded_tool_result(tool_name, result.error))
             else:
                 await params.result_callback({"error": result.error})
 

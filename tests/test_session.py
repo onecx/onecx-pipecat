@@ -90,6 +90,7 @@ async def test_version_is_pinned_in_ready_entries_and_structured_logs(reference,
                 VoiceEntry(
                     kind=kind,
                     text="hi",
+                    idempotency_key=f"key-{kind.value}",
                     status=VoiceEntryStatus.INTERRUPTED,
                     agent_config_version="must-be-overridden",
                 )

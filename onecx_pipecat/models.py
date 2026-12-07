@@ -122,35 +122,53 @@ class AgentToolSnapshot(BaseModel):
 class VoiceEntryKind(StrEnum):
     HUMAN = "HUMAN"
     ASSISTANT = "ASSISTANT"
-    ASSISTANT_CHECKPOINT = "ASSISTANT_CHECKPOINT"
     TOOL_PROPOSAL = "TOOL_PROPOSAL"
     TOOL_DECISION = "TOOL_DECISION"
     TOOL_RESULT = "TOOL_RESULT"
 
 
 class VoiceEntryStatus(StrEnum):
-    """Terminal lifecycle state of a durable voice entry.
+    """Lifecycle state of a durable conversation entry (chat-svc ``EntryStatus``).
 
-    A voice entry is written exactly once, already in a terminal state
-    (``COMPLETED`` when the turn ran to its natural end, ``INTERRUPTED`` when
-    the user barged in and cut the assistant output short). Interim streaming
-    states are carried by the wire protocol, never by a persisted entry.
+    ``IN_PROGRESS`` is a hidden checkpoint of an assistant reply that is still
+    streaming: it holds the complete captions delivered to the client so far,
+    grows cumulatively and is excluded from replay. ``COMPLETED`` (the turn ran
+    to its natural end) and ``INTERRUPTED`` (barge-in, disconnect or
+    reconciliation of an abandoned run) are terminal and immutable.
     """
 
+    IN_PROGRESS = "IN_PROGRESS"
     COMPLETED = "COMPLETED"
     INTERRUPTED = "INTERRUPTED"
 
+    @property
+    def terminal(self) -> bool:
+        return self is not VoiceEntryStatus.IN_PROGRESS
+
 
 class VoiceEntry(BaseModel):
-    """A durable conversation entry (visible or hidden checkpoint)."""
+    """A write of a durable conversation entry, identified by its idempotency key.
+
+    Writing the same key again updates the entry: a checkpoint's text only
+    grows, and a terminal entry never changes.
+    """
 
     kind: VoiceEntryKind
     text: str
-    hidden: bool = False
-    idempotency_key: str | None = None
-    # Terminal state the entry was finalized in (see ``VoiceEntryStatus``).
+    idempotency_key: str
     status: VoiceEntryStatus = VoiceEntryStatus.COMPLETED
-    # Stamped by the session from its pinned snapshot before persistence.
+    # Stamped by the session from its pinned snapshot when empty.
+    agent_config_version: str = ""
+
+
+class StoredEntry(BaseModel):
+    """A conversation entry as the store returns it."""
+
+    idempotency_key: str
+    kind: VoiceEntryKind
+    text: str
+    status: VoiceEntryStatus
+    sequence: int = 0
     agent_config_version: str = ""
 
 

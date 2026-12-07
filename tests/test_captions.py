@@ -102,6 +102,17 @@ async def test_failed_write_is_not_recorded_or_consumed_by_later_reply():
     assert await _settle(ledger, "reply-2") == "Next reply."
 
 
+async def test_only_written_captions_reach_the_checkpoint_hook():
+    ledger = CaptionLedger()
+    delivered = []
+    ledger.on_delivered = lambda context_id, text: delivered.append((context_id, text))
+    output = _Output(ledger, delivered=False)
+    await output.send_message(await _wire_caption(_tts("Unwritten.", "reply-1")))
+    output.delivered = True
+    await output.send_message(await _wire_caption(_tts("Written.", "reply-1")))
+    assert delivered == [("reply-1", "Written.")]
+
+
 async def test_non_caption_transport_messages_are_not_recorded():
     ledger = CaptionLedger()
     output = _Output(ledger)

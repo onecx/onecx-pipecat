@@ -1,6 +1,6 @@
-"""Voice-session wire protocol (version 4).
+"""Voice-session wire protocol (version 5).
 
-The handshake commands (``start_session``) are plain JSON text messages handled
+The handshake commands (``start_session``, ``resume_session``) are plain JSON text messages handled
 by the endpoint before the Pipecat pipeline starts. Once the session is READY
 the socket belongs to the pipeline's ``OnecxFrameSerializer``,
 which additionally understands ``audio`` (and, with client turn detection,
@@ -18,7 +18,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-PROTOCOL_VERSION = 4
+PROTOCOL_VERSION = 5
 
 # Bounds on page context sent by the client; larger input is rejected, not truncated.
 MAX_AI_CONTEXT_ENTRIES = 20
@@ -47,6 +47,21 @@ class StartSession(BaseModel):
     agent_config_version: str | None = None
 
 
+class ResumeSession(BaseModel):
+    """Re-attach to a disconnected voice session within its grace period.
+
+    The tokens are verified again and must belong to the session's user. The
+    session starts a fresh run whose context is replayed, in sequence order,
+    from the durable conversation entries; nothing of the abandoned run is
+    resumed.
+    """
+
+    type: Literal["resume_session"] = "resume_session"
+    session_id: str
+    apm_principal_token: str
+    authorization: str = ""
+
+
 class ContextUpdate(BaseModel):
     """Replace the page context; it applies from the next LLM turn on."""
 
@@ -68,7 +83,7 @@ class StopSession(BaseModel):
     type: Literal["stop"] = "stop"
 
 
-Command = StartSession | StopSession | RefreshToken | ContextUpdate
+Command = StartSession | ResumeSession | StopSession | RefreshToken | ContextUpdate
 
 
 class SessionReady(BaseModel):
@@ -78,6 +93,7 @@ class SessionReady(BaseModel):
     schema_version: str
     agent_config_version: str
     protocol_version: int = PROTOCOL_VERSION
+    resumed: bool = False
 
 
 class Transcript(BaseModel):
@@ -132,20 +148,35 @@ class TurnComplete(BaseModel):
 
 
 class DegradedCapability(BaseModel):
-    """A capability is unavailable this session (e.g. an MCP server failed).
+    """A capability is unavailable (an MCP server at discovery, or one tool call).
 
     The session continues with the remaining capabilities; this event lets a
-    client surface the degradation to the user.
+    client surface the degradation to the user. ``capability`` is ``mcp`` with
+    the ``server`` and, for a failed call, the ``tool``.
     """
 
     kind: Literal["degraded_capability"] = "degraded_capability"
     reason: str = ""
+    capability: str = ""
+    server: str = ""
+    tool: str = ""
+
+
+class CapabilityRestored(BaseModel):
+    """A degraded capability works again: ``persistence`` (new turns are accepted
+    again) or ``stt`` (speech recognition was restarted)."""
+
+    kind: Literal["capability_restored"] = "capability_restored"
+    capability: Literal["persistence", "stt"]
 
 
 class ErrorEvent(BaseModel):
     kind: Literal["error"] = "error"
     code: str
     message: str
+    # True when the session keeps running and the failure may clear by itself
+    # (a ``capability_restored`` follows) or on a retry by the client.
+    retryable: bool = False
 
 
 EndReason = Literal[
@@ -157,6 +188,7 @@ EndReason = Literal[
     "session_max_duration",
     "session_idle_timeout",
     "audio_message_too_large",
+    "persistence_inconsistent",
 ]
 
 
@@ -180,6 +212,7 @@ Event = (
     | TurnComplete
     | ErrorEvent
     | DegradedCapability
+    | CapabilityRestored
     | SessionClosed
 )
 
@@ -236,6 +269,16 @@ def decode_command(raw: dict) -> Command | None:
                 authorization=_optional_str(raw, "authorization"),
                 ai_context=ai_context,
                 agent_config_version=agent_config_version,
+            )
+        case "resume_session":
+            session_id = raw.get("session_id")
+            apm_principal_token = _principal_token(raw)
+            if not isinstance(session_id, str) or not session_id or apm_principal_token is None:
+                return None
+            return ResumeSession(
+                session_id=session_id,
+                apm_principal_token=apm_principal_token,
+                authorization=_optional_str(raw, "authorization"),
             )
         case "context_update":
             ai_context = _ai_context(raw)

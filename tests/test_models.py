@@ -9,6 +9,7 @@ from onecx_pipecat.models import (
     ToolRule,
     VoiceEntry,
     VoiceEntryKind,
+    VoiceEntryStatus,
 )
 
 
@@ -18,10 +19,16 @@ def test_principal_round_trips():
     assert p.roles == ["operator"]
 
 
-def test_voice_entry_hidden_default_false():
-    e = VoiceEntry(kind=VoiceEntryKind.HUMAN, text="hi")
-    assert e.hidden is False
-    assert e.idempotency_key is None
+def test_voice_entry_defaults_to_a_completed_write_of_its_key():
+    e = VoiceEntry(kind=VoiceEntryKind.HUMAN, text="hi", idempotency_key="k")
+    assert e.status is VoiceEntryStatus.COMPLETED
+    assert e.agent_config_version == ""
+
+
+def test_only_in_progress_is_not_terminal():
+    assert not VoiceEntryStatus.IN_PROGRESS.terminal
+    assert VoiceEntryStatus.COMPLETED.terminal
+    assert VoiceEntryStatus.INTERRUPTED.terminal
 
 
 def test_tool_proposal_defaults_to_pending():

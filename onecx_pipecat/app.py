@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
-from contextlib import suppress
 from dataclasses import asdict
 from importlib import metadata
 from urllib.parse import urlparse
@@ -14,13 +12,16 @@ from uuid import uuid4
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 from onecx_pipecat.container import AppContainer
-from onecx_pipecat.protocol import ErrorEvent, Event, decode_command
+from onecx_pipecat.protocol import ErrorEvent, Event, ResumeSession, decode_command
+from onecx_pipecat.registry import SessionRegistry
 from onecx_pipecat.session import SessionState, VoiceSession
 
 # WebSocket close code for an unauthenticated or otherwise rejected connection.
 _WS_POLICY_VIOLATION = 1008
 # Close reason sent when the browser origin is not allowed to open a session.
 _WS_ORIGIN_NOT_ALLOWED = "origin_not_allowed"
+# WebSocket close code for a resume that may succeed when retried later.
+_WS_TRY_AGAIN_LATER = 1013
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,8 @@ def _origin_allowed(websocket: WebSocket, policy: str) -> bool:
 
 def create_app(container: AppContainer, expiry_check_seconds: float = 5.0) -> FastAPI:
     app = FastAPI(title=container.settings.app_name)
+    registry = container.sessions
+    registry.check_interval = expiry_check_seconds
 
     @app.get("/healthz")
     async def healthz() -> dict:
@@ -90,27 +93,15 @@ def create_app(container: AppContainer, expiry_check_seconds: float = 5.0) -> Fa
             )
             await websocket.close(code=_WS_POLICY_VIOLATION, reason=_WS_ORIGIN_NOT_ALLOWED)
             return
-        session = VoiceSession(uuid4().hex, container)
+        session = VoiceSession(uuid4().hex, container, registry)
 
         async def send(events: list[Event]) -> None:
             for event in events:
                 await websocket.send_json(event.model_dump())
 
-        async def watch_expiry() -> None:
-            # An idle session must end at token expiry (and at its maximum duration),
-            # not only when audio arrives.
-            while True:
-                await asyncio.sleep(expiry_check_seconds)
-                if events := session.check_expiry():
-                    await session.end_pipeline(events, _WS_POLICY_VIOLATION)
-                    return
-                if session.max_duration_exceeded():
-                    await session.end_for_limit("session_max_duration")
-                    return
-
-        watcher: asyncio.Task | None = None
+        running = resumed = False
         try:
-            # Handshake: only a valid ``start_session`` moves on to the pipeline.
+            # Handshake: a valid ``start_session`` or ``resume_session`` moves on to the pipeline.
             while True:
                 raw = await websocket.receive_text()
                 try:
@@ -121,6 +112,17 @@ def create_app(container: AppContainer, expiry_check_seconds: float = 5.0) -> Fa
                 if command is None:
                     await send([ErrorEvent(code="bad_command", message="malformed command")])
                     continue
+                if isinstance(command, ResumeSession):
+                    target, events = await _resume(registry, command)
+                    await send(events)
+                    if target is not None:
+                        session, resumed = target, True
+                        break
+                    retryable = any(isinstance(e, ErrorEvent) and e.retryable for e in events)
+                    await websocket.close(
+                        code=_WS_TRY_AGAIN_LATER if retryable else _WS_POLICY_VIOLATION
+                    )
+                    return
                 await send(await session.dispatch(command))
                 if session.state is SessionState.READY:
                     break
@@ -129,15 +131,30 @@ def create_app(container: AppContainer, expiry_check_seconds: float = 5.0) -> Fa
                         code=_WS_POLICY_VIOLATION if session.start_failed else 1000
                     )
                     return
-            watcher = asyncio.create_task(watch_expiry())
+            session.start_watcher()
+            running = True
             await session.run_pipeline(websocket)
         except WebSocketDisconnect:
             return
         finally:
-            await session.release()
-            if watcher is not None:
-                watcher.cancel()
-                with suppress(asyncio.CancelledError):
-                    await watcher
+            if not running:
+                # A resumed session stays resumable; a new one ends for good.
+                if resumed:
+                    session.detach()
+                else:
+                    await session.release()
 
     return app
+
+
+async def _resume(
+    registry: SessionRegistry, command: ResumeSession
+) -> tuple[VoiceSession | None, list[Event]]:
+    """The resumed session (None if the resume failed) and the events to send."""
+    target = registry.get(command.session_id)
+    if target is None:
+        return None, [ErrorEvent(code="session_not_found", message="no resumable voice session")]
+    events = await target.resume(command)
+    if target.state is SessionState.READY and not any(isinstance(e, ErrorEvent) for e in events):
+        return target, events
+    return None, events

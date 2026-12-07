@@ -149,7 +149,12 @@ def test_next_user_entry_waits_for_delayed_completion_callback(monkeypatch):
             assert end_processed.wait(timeout=3)
             _speak(ws)
             _until(ws, "assistant_text")
-            assert [entry.kind for entry in persistence.entries] == [VoiceEntryKind.HUMAN]
+            # Reply 1 holds its place in sequence order through its checkpoint; the
+            # next human entry waits until reply 1 queued its terminal write.
+            assert [(e.kind, e.status) for e in persistence.entries] == [
+                (VoiceEntryKind.HUMAN, VoiceEntryStatus.COMPLETED),
+                (VoiceEntryKind.ASSISTANT, VoiceEntryStatus.IN_PROGRESS),
+            ]
             release_handler.set()
             completed = 0
             while completed < 2:
@@ -337,14 +342,14 @@ def test_next_user_entry_waits_for_interrupted_reply_to_be_saved(monkeypatch):
     save_waiting = threading.Event()
 
     class SlowAssistantPersistence(FakePersistence):
-        async def append(self, session_id, entry, **kwargs):
+        async def put_entry(self, chat_id, entry, **kwargs):
             if (
                 entry.kind is VoiceEntryKind.ASSISTANT
                 and entry.status is VoiceEntryStatus.INTERRUPTED
             ):
                 save_waiting.set()
                 await asyncio.to_thread(release_save.wait)
-            return await super().append(session_id, entry, **kwargs)
+            return await super().put_entry(chat_id, entry, **kwargs)
 
     class RecordingLLM(InMemoryLLM):
         def __init__(self):
@@ -377,7 +382,11 @@ def test_next_user_entry_waits_for_interrupted_reply_to_be_saved(monkeypatch):
             _speak(ws)
             _until(ws, "assistant_text")
             assert save_waiting.wait(timeout=3)
-            assert [entry.kind for entry in persistence.entries] == [VoiceEntryKind.HUMAN]
+            # Writes are ordered: the next human entry queues behind the slow one.
+            assert [(e.kind, e.status) for e in persistence.entries] == [
+                (VoiceEntryKind.HUMAN, VoiceEntryStatus.COMPLETED),
+                (VoiceEntryKind.ASSISTANT, VoiceEntryStatus.IN_PROGRESS),
+            ]
             release_save.set()
             completed = 0
             while completed < 2:
