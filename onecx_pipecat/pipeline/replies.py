@@ -128,6 +128,10 @@ class ReplyTracker:
         self._downstream_sync: _ContextSync | None = None
         self._upstream_sync: _ContextSync | None = None
 
+    @property
+    def writer(self) -> EntryWriter:
+        return self._writer
+
     def attach_context_syncs(self, downstream: _ContextSync, upstream: _ContextSync) -> None:
         self._downstream_sync = downstream
         self._upstream_sync = upstream
@@ -307,7 +311,10 @@ class ReplyTracker:
         )
 
     async def _persist_reply(self, reply: AssistantReply, status: VoiceEntryStatus) -> None:
-        """Queue the reply's terminal write; ``turn_complete`` follows once it is durable."""
+        """Queue the reply's terminal write; ``turn_complete`` follows once it is durable.
+
+        Teardown may cancel the wait for the acknowledgement; the write stays queued.
+        """
         try:
             written = await self._submit_terminal(reply, status)
         finally:
@@ -315,7 +322,7 @@ class ReplyTracker:
         if written is None:
             return
         try:
-            await written
+            await asyncio.shield(written)
         except PersistenceError:
             return  # reported by the writer; no acknowledgement without a durable entry
         await self._emit(TurnComplete(entry_id=reply.key))

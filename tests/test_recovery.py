@@ -482,6 +482,23 @@ def test_a_permanent_persistence_failure_ends_the_session(recovery):
             wait_for_close(ws)
 
 
+def test_a_session_blocked_on_persistence_still_ends_when_its_token_expires(recovery):
+    container, persistence, _, _ = recovery
+    container.settings.persistence.drain_timeout_secs = 0.2
+    persistence.fail_human = True
+    with TestClient(create_app(container, expiry_check_seconds=0.01)) as client:
+        with client.websocket_connect("/ws/voice") as ws:
+            session_id = _start(ws)
+            _speak(ws)
+            error = _until(ws, "error")[-1]
+            assert (error["code"], error["retryable"]) == ("persistence_failed", True)
+            container.auth.mark_expired("t-1")
+            events = _until(ws, "session_closed", timeout=10)
+            assert events[-1]["reason"] == "token_expired"
+            wait_for_close(ws)
+        _wait_until(lambda: session_id not in container.sessions)
+
+
 class _GivingUpSTT(InMemorySTT):
     """Fails for good on its first audio, like Transcribe after exhausted reconnects."""
 
@@ -607,3 +624,87 @@ def test_the_degraded_tool_result_tells_the_model_to_continue():
     }
     assert "Continue without this tool" in result["instruction"]
     json.dumps(result)
+
+
+# -- lifecycle races ----------------------------------------------------------
+
+
+class _Socket:
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+        self.closed: int | None = None
+
+    async def send_json(self, data: dict) -> None:
+        self.sent.append(data)
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        self.closed = code
+
+
+async def _ready_session(container) -> VoiceSession:
+    session = VoiceSession("s-race", container, container.sessions)
+    events = await session.dispatch(
+        StartSession(agent_id="onecx-agent", chat_id="chat-1", apm_principal_token="t-1")
+    )
+    assert events[0].kind == "session_ready"
+    assert "s-race" in container.sessions
+    return session
+
+
+async def test_a_run_that_ended_for_good_is_not_revived_by_a_racing_resume():
+    container = fake_container(token="t-1")
+    container.settings.voice.resume_grace_secs = 30
+    session = await _ready_session(container)
+    # A stop ended the run while a resume preempted it.
+    await session._stop()
+    session._preempted = True
+    socket = _Socket()
+    await session._after_run(socket)
+    assert session.state is SessionState.CLOSED
+    assert "s-race" not in container.sessions
+    assert socket.sent[-1] == {"kind": "session_closed", "reason": "client_stopped"}
+    assert socket.closed == 1000
+
+
+async def test_the_watcher_keeps_enforcing_limits_after_a_failed_check(monkeypatch):
+    container = fake_container(token="t-1")
+    container.settings.voice.resume_grace_secs = 0.01
+    container.sessions.check_interval = 0.01
+    session = await _ready_session(container)
+    session.state = SessionState.DETACHED
+    session._detached_at = time.monotonic()
+    close = session._close
+    calls = []
+
+    async def flaky_close() -> None:
+        calls.append(None)
+        if len(calls) == 1:
+            raise RuntimeError("drain failed")
+        await close()
+
+    monkeypatch.setattr(session, "_close", flaky_close)
+    session.start_watcher()
+    for _ in range(200):
+        if session.state is SessionState.CLOSED:
+            break
+        await session_module.asyncio.sleep(0.01)
+    assert session.state is SessionState.CLOSED
+    assert len(calls) == 2
+    assert "s-race" not in container.sessions
+
+
+async def test_a_failing_close_still_releases_the_session(monkeypatch):
+    container = fake_container(token="t-1")
+    session = await _ready_session(container)
+    writer = session.writer
+    assert writer is not None
+
+    async def broken_drain(timeout=None) -> bool:
+        raise RuntimeError("drain failed")
+
+    monkeypatch.setattr(writer, "drain", broken_drain)
+    with pytest.raises(RuntimeError):
+        await session._close()
+    assert session.state is SessionState.CLOSED
+    assert "s-race" not in container.sessions
+    assert writer._worker is None

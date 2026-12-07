@@ -32,8 +32,10 @@ HistoryMessage = dict[str, str]
 _ROLE_BY_MESSAGE_TYPE = {"HUMAN": "user", "ASSISTANT": "assistant"}
 _PERSISTED_KINDS = (VoiceEntryKind.HUMAN, VoiceEntryKind.ASSISTANT)
 # Statuses after which a retry may succeed: the service is down or overloaded,
-# or the token was rejected and may have been refreshed meanwhile.
-_RETRYABLE_STATUS = frozenset({401, 403, 408, 425, 429})
+# or the token was rejected (401) and may have been refreshed meanwhile; that
+# retry is bounded, since the session ends when its token expires. A 403 is
+# final: the user lacks access to the chat, which no retry restores.
+_RETRYABLE_STATUS = frozenset({401, 408, 425, 429})
 
 INVALID_STATE = "INVALID_STATE"
 IDEMPOTENCY_CONFLICT = "IDEMPOTENCY_CONFLICT"
@@ -43,7 +45,7 @@ class PersistenceError(Exception):
     """Raised when entries cannot be saved or loaded.
 
     ``retryable`` is true when the same request may succeed later (transport
-    failures, 5xx, 429, rejected tokens). ``code`` is chat-svc's problem
+    failures, 5xx, 429, a rejected token). ``code`` is chat-svc's problem
     ``errorCode`` when it reported one.
     """
 

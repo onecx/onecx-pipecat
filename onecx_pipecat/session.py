@@ -322,21 +322,29 @@ class VoiceSession:
         interval = self._registry.check_interval if self._registry is not None else 5.0
         while self.state is not SessionState.CLOSED:
             await asyncio.sleep(interval)
-            if self.state is SessionState.READY:
-                if events := self.check_expiry():
-                    await self.end_pipeline(events, _POLICY_VIOLATION)
-                elif self.max_duration_exceeded():
-                    await self.end_for_limit("session_max_duration")
-            elif (
-                self.state is SessionState.DETACHED
-                and not self._resume_lock.locked()
-                and (
-                    self._container.auth.is_expired(self._apm_principal_token)
-                    or self.max_duration_exceeded()
-                    or self.resume_grace_exceeded()
+            try:
+                await self._check_limits()
+            except Exception:  # noqa: BLE001 - the limits must stay enforced
+                logger.exception(
+                    "Voice session watcher check failed", extra={"session_id": self.session_id}
                 )
-            ):
-                await self._close()
+
+    async def _check_limits(self) -> None:
+        if self.state is SessionState.READY:
+            if events := self.check_expiry():
+                await self.end_pipeline(events, _POLICY_VIOLATION)
+            elif self.max_duration_exceeded():
+                await self.end_for_limit("session_max_duration")
+        elif (
+            self.state is SessionState.DETACHED
+            and not self._resume_lock.locked()
+            and (
+                self._container.auth.is_expired(self._apm_principal_token)
+                or self.max_duration_exceeded()
+                or self.resume_grace_exceeded()
+            )
+        ):
+            await self._close()
 
     # -- tools --------------------------------------------------------------
 
@@ -536,13 +544,8 @@ class VoiceSession:
 
     async def _settle_run(self) -> None:
         """After a run: let queued writes land, then terminalize its open checkpoints."""
-        writer = self._writer
-        if writer is None:
-            return
-        timeout = self._container.settings.persistence.drain_timeout_secs
-        await writer.drain(timeout)
-        writer.reconcile_open()
-        await writer.drain(timeout)
+        if self._writer is not None:
+            await _settle(self._writer, self._container.settings.persistence.drain_timeout_secs)
 
     async def _after_run(self, websocket: WebSocket) -> None:
         await self._settle_run()
@@ -551,8 +554,10 @@ class VoiceSession:
             and (self._disconnected or self._preempted)
             and self._container.settings.voice.resume_grace_secs > 0
         )
-        if self._preempted:
+        if self._preempted and not self._ended and self.state is not SessionState.CLOSED:
             # A resume took the session over; the old socket just goes away.
+            # A run that also ended for good (stop, a limit, a fatal failure)
+            # closes below instead, and the waiting resume finds no session.
             self.state = SessionState.DETACHED
             self._detached_at = time.monotonic()
             await _close_quietly(websocket, _NORMAL_CLOSURE)
@@ -563,7 +568,7 @@ class VoiceSession:
             logger.info("Voice session detached", extra={"session_id": self.session_id})
             await _close_quietly(websocket, _NORMAL_CLOSURE)
             return
-        await self._close()
+        await self._close(settled=True)
         try:
             for event in self._final_events or [SessionClosed(reason="pipeline_ended")]:
                 await websocket.send_json(event.model_dump())
@@ -625,26 +630,34 @@ class VoiceSession:
             await self._worker.cancel(reason="released")
         await self._close()
 
-    async def _close(self) -> None:
-        """Close for good: settle the writes, drop the session from the registry."""
+    async def _close(self, *, settled: bool = False) -> None:
+        """Close for good: settle the writes, drop the session from the registry.
+
+        ``settled``: the run's writes were just settled, so they are not waited for again.
+        """
         if self.state is SessionState.CLOSED and self._writer is None:
             return
         self.state = SessionState.CLOSED
         self._ended = True
         writer, self._writer = self._writer, None
-        if writer is not None:
-            timeout = self._container.settings.persistence.drain_timeout_secs
-            await writer.drain(timeout)
-            writer.reconcile_open()
-            await writer.drain(timeout)
-            await writer.close()
-        if self._registry is not None:
-            self._registry.remove(self)
-        for task in list(self._background):
-            task.cancel()
-        watcher, self._watcher = self._watcher, None
-        if watcher is not None and watcher is not asyncio.current_task():
-            watcher.cancel()
+        try:
+            if writer is not None:
+                try:
+                    if not settled:
+                        await _settle(
+                            writer, self._container.settings.persistence.drain_timeout_secs
+                        )
+                finally:
+                    await writer.close()
+        finally:
+            # Always let go of the session, even if settling the writes failed.
+            if self._registry is not None:
+                self._registry.remove(self)
+            for task in list(self._background):
+                task.cancel()
+            watcher, self._watcher = self._watcher, None
+            if watcher is not None and watcher is not asyncio.current_task():
+                watcher.cancel()
 
     def _spawn(self, coroutine) -> None:
         """Run best-effort background work; its failures are logged, never raised."""
@@ -1066,6 +1079,16 @@ def _interrupted(entry: StoredEntry) -> VoiceEntry:
         status=VoiceEntryStatus.INTERRUPTED,
         agent_config_version=entry.agent_config_version,
     )
+
+
+async def _settle(writer: EntryWriter, timeout: float) -> bool:
+    """Let queued writes land, then interrupt the open checkpoints; False if not all landed.
+
+    While writes are failing this waits once, then queues the interruptions behind them.
+    """
+    landed = await writer.drain(timeout)
+    writer.reconcile_open()
+    return landed and await writer.drain(timeout)
 
 
 async def _close_quietly(websocket: WebSocket, code: int) -> None:

@@ -75,12 +75,17 @@ class EntryWriter:
         self._idle = asyncio.Event()
         self._idle.set()
         self._blocked = False
+        self._blocked_event = asyncio.Event()
         self._failure: PersistenceError | None = None
 
     @property
     def blocked(self) -> bool:
         """A write failed and is being retried; no new turns until it succeeds."""
         return self._blocked
+
+    async def wait_blocked(self) -> None:
+        """Return once a write failure blocks the writer; at once while it is blocked."""
+        await self._blocked_event.wait()
 
     @property
     def failed(self) -> bool:
@@ -174,7 +179,7 @@ class EntryWriter:
                         future.set_result(None)
             if not self._blocked:
                 break
-            self._blocked = False
+            self._set_blocked(False)
             logger.info("Conversation persistence restored")
             # Reporting may yield; writes submitted meanwhile are picked up above,
             # since this task still counts as the running worker.
@@ -195,7 +200,7 @@ class EntryWriter:
                     await self._fail(exc)
                     return False
                 if not self._blocked:
-                    self._blocked = True
+                    self._set_blocked(True)
                     logger.warning("Conversation entry write failed, retrying: %s", exc)
                     await self._emit(
                         ErrorEvent(
@@ -210,6 +215,13 @@ class EntryWriter:
             await asyncio.sleep(delay)
             delay = min(delay * 2, self._retry_max)
 
+    def _set_blocked(self, blocked: bool) -> None:
+        self._blocked = blocked
+        if blocked:
+            self._blocked_event.set()
+        else:
+            self._blocked_event.clear()
+
     def _record(self, entry: VoiceEntry) -> None:
         key = entry.idempotency_key
         if entry.status.terminal:
@@ -221,7 +233,7 @@ class EntryWriter:
     async def _fail(self, failure: PersistenceError) -> None:
         logger.error("Conversation entry write failed permanently: %s", failure)
         self._failure = failure
-        self._blocked = False
+        self._set_blocked(False)
         for pending in self._queue:
             for future in pending.futures:
                 if not future.done():

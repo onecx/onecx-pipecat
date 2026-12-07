@@ -114,9 +114,34 @@ class _ContextSync(FrameProcessor):
             for completion in prior_completions:
                 self._completions.pop(completion, None)
 
+    async def wait_for_teardown_saves(self) -> None:
+        """Wait for the replies' saves, or only until they are queued while the writer is blocked.
+
+        A blocked writer keeps its queued writes (the session settles them after
+        the run), so teardown does not wait for their acknowledgements.
+        """
+        saves = asyncio.ensure_future(self.wait_for_saves())
+        blocked = asyncio.ensure_future(self._replies.writer.wait_blocked())
+        try:
+            await asyncio.wait({saves, blocked}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            blocked.cancel()
+        if saves.done():
+            saves.result()
+            return
+        saves.cancel()
+        pending = [completion for completion in self._completions if not completion.is_set()]
+        if pending:
+            await asyncio.gather(*(completion.wait() for completion in pending))
+        for task in list(self._saves):
+            task.cancel()
+        self._completions.clear()
+
     async def cleanup(self) -> None:
         try:
-            await asyncio.wait_for(self.wait_for_saves(), timeout=_TEARDOWN_SAVE_TIMEOUT_SECS)
+            await asyncio.wait_for(
+                self.wait_for_teardown_saves(), timeout=_TEARDOWN_SAVE_TIMEOUT_SECS
+            )
         except TimeoutError:
             pending = {
                 name

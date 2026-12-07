@@ -100,6 +100,7 @@ async def test_requests_carry_the_service_auth():
         (httpx.Response(503), True, ""),
         (httpx.Response(429), True, ""),
         (httpx.Response(401), True, ""),
+        (httpx.Response(403), False, ""),
         (httpx.Response(404), False, ""),
         (httpx.Response(400, json={"errorCode": "INVALID_STATE"}), False, "INVALID_STATE"),
         (

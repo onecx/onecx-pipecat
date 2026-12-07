@@ -122,7 +122,8 @@ entry never changes.
 
 `HttpChatPersistence` calls onecx-chat-svc with the service token and the
 user's propagated `apm-principal-token`. Failures raise `PersistenceError`
-with `retryable` (transport failures, 5xx, 401, 403, 408, 425 and 429) and
+with `retryable` (transport failures, 5xx, 401, 408, 425 and 429; a 403 is final,
+since the user lacks access to the chat) and
 chat-svc's problem `code` (`INVALID_STATE` for a write to a terminal entry,
 `IDEMPOTENCY_CONFLICT` for an incompatible one).
 

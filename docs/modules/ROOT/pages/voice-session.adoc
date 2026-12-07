@@ -378,18 +378,22 @@ same failed tool again in the same user turn returns the same result without
 another call or event; the next user turn may try it again.
 * *Persistence:* writes are sent one at a time in conversation order; a newer
 write of a queued entry replaces the queued one. A retryable failure (service
-unreachable, 5xx, 429, rejected token) sends one
+unreachable, 5xx, 429, a rejected token that a refresh may replace) sends one
 `error{persistence_failed, retryable: true}` and retries the same write with
 exponential backoff (`persistence.retry_initial_secs` to
 `persistence.retry_max_secs`; the PUT is idempotent). Until every queued write
 has landed the session takes no new turns: user audio and turn starts are
 dropped, while a reply already streaming finishes and queues its writes. Then
-`capability_restored{persistence}` is sent. A non-retryable failure (a write
-chat-svc rejects) means the history could diverge: `error{persistence_failed,
+`capability_restored{persistence}` is sent. The retries are bounded by the
+session's limits: when its token expires the session ends with `token_expired`.
+A non-retryable failure (a write chat-svc rejects, or a 403 because the user
+lost access to the chat) means the history could diverge: `error{persistence_failed,
 retryable: false}`, then `session_closed{persistence_inconsistent}`.
-* A `stop` while persistence is failing waits for the reply's writes (up to
-20 s) and the writer queue (twice `persistence.drain_timeout_secs`) before
-`session_closed`.
+* A `stop` (or any other end) while persistence is failing waits only until the
+reply's writes are queued, then up to `persistence.drain_timeout_secs` for the
+queue before `session_closed`; writes still queued then are lost from this
+session, and its open checkpoints are interrupted by the stale-run
+reconciliation of a later voice session in the chat (see <<stale-runs>>).
 
 == Closing
 

@@ -200,3 +200,20 @@ async def test_drain_times_out_while_a_write_hangs_and_close_stops_the_worker():
     writer.submit(_entry("a1", "x"))
     assert not await writer.drain(0.05)
     await writer.close()
+
+
+async def test_wait_blocked_returns_once_a_write_fails_and_while_blocked():
+    store = FakePersistence()
+    store.fail_writes = 2
+    r = _Recorder(store)
+    waiter = asyncio.ensure_future(r.writer.wait_blocked())
+    await asyncio.sleep(0)
+    assert not waiter.done()
+    r.writer.submit(_entry("h1", "hello", kind=VoiceEntryKind.HUMAN))
+    await asyncio.wait_for(waiter, 1)
+    await asyncio.wait_for(r.writer.wait_blocked(), 0.1)
+    assert await r.writer.drain(1)
+    still_waiting = asyncio.ensure_future(r.writer.wait_blocked())
+    await asyncio.sleep(0.01)
+    assert not still_waiting.done()
+    still_waiting.cancel()
