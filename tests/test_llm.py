@@ -1,7 +1,8 @@
 import warnings
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
-from pydantic import SecretStr
 
 from onecx_pipecat.config import CredentialsSettings, Settings
 from onecx_pipecat.models import AgentConfigSnapshot, ModelSnapshot, ProviderSnapshot
@@ -21,10 +22,14 @@ def _snap(ptype="OPENAI", *, url="", auth="API_KEY", ref=_REF, params="", ident=
 
 
 def _build(snapshot):
-    creds = CredentialResolver(CredentialsSettings(refs={_REF: SecretStr("sk-test")}))
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", DeprecationWarning)
-        return build_llm(snapshot, Settings(), creds)
+    with TemporaryDirectory() as directory:
+        provider_dir = Path(directory) / "p1"
+        provider_dir.mkdir()
+        (provider_dir / "api-key").write_text("sk-test")
+        creds = CredentialResolver(CredentialsSettings(directory=directory))
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            return build_llm(snapshot, Settings(), creds)
 
 
 def test_openai():
@@ -53,6 +58,11 @@ def test_ollama():
     assert llm._settings.model == "m-1"
 
 
+def test_ollama_uses_resolved_authorization_header():
+    llm = _build(_snap("OLLAMA", url="http://ollama:11434/v1"))
+    assert llm._client.default_headers["Authorization"] == "sk-test"
+
+
 def test_anthropic():
     from pipecat.services.anthropic.llm import AnthropicLLMService
 
@@ -70,6 +80,8 @@ def test_anthropic_with_custom_url_and_without_key():
 def test_unknown_credential_ref_fails_closed():
     with pytest.raises(CredentialError):
         _build(_snap(ref="credential://other"))
+    with pytest.raises(CredentialError):
+        _build(_snap(ref="credential://tool/p1/api-key"))
 
 
 @pytest.mark.parametrize(

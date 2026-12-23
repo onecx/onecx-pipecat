@@ -37,8 +37,8 @@ token;
 . pins the agent configuration (provider, model, system prompt, skills, MCP
 servers) for the whole session: an optional `agent_config_version` selects an
 exact saved version id; omission or null selects the agent's active version;
-. builds the LLM (provider credentials are resolved from
-`ONECX_CREDENTIALS__REFS`) and the speech services for the pinned language;
+. builds the LLM (provider credentials are read from mounted files) and the
+speech services for the pinned language;
 . discovers MCP tools once and keeps only those that resolve to `ALWAYS_ALLOW`.
 
 Every step fails closed: a typed `error` event, then `session_closed` (reason

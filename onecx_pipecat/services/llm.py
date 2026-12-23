@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from onecx_pipecat.config import Settings
 from onecx_pipecat.models import AgentConfigSnapshot
-from onecx_pipecat.services.credentials import CredentialResolver
+from onecx_pipecat.services.credentials import CredentialError, CredentialResolver
 
 if TYPE_CHECKING:
     from pipecat.services.llm_service import LLMService
@@ -113,8 +113,11 @@ def build_llm(
     if provider is None or model is None:
         raise LlmConfigError("agent configuration has no provider or model")
     params = parse_model_params(model.model_params)
-    api_key = _resolve_api_key(provider.auth_mode, provider.credential_ref, credentials)
     ptype = provider.type.upper()
+    if ptype == "OLLAMA" and not provider.auth_mode and provider.credential_ref:
+        api_key = None
+    else:
+        api_key = _resolve_api_key(provider.auth_mode, provider.credential_ref, credentials)
 
     if ptype == "OPENAI":
         from pipecat.services.openai.llm import OpenAILLMService
@@ -163,8 +166,9 @@ def build_llm(
     if ptype == "OLLAMA":
         from pipecat.services.ollama.llm import OLLamaLLMService
 
-        # Pipecat's Ollama service sends a fixed placeholder key; a credential is ignored.
         kwargs = {"base_url": provider.llm_url} if provider.llm_url else {}
+        if api_key is not None:
+            kwargs["default_headers"] = {"Authorization": api_key}
         return OLLamaLLMService(
             settings=OLLamaLLMService.Settings(model=model.model_identifier, **params), **kwargs
         )
@@ -195,5 +199,7 @@ def _resolve_api_key(
     if mode == "OAUTH":
         raise LlmConfigError("OAUTH provider authentication is not supported")
     if mode == "API_KEY" or credential_ref:
+        if not credential_ref.startswith("credential://provider/"):
+            raise CredentialError("invalid provider credential reference")
         return credentials.resolve(credential_ref)
     return None

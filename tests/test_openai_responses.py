@@ -262,8 +262,15 @@ def _build_responses_llm(*, url: str, params: str):
         ),
         model=ModelSnapshot(model_identifier="gpt-luna", model_params=params),
     )
-    credentials = CredentialResolver(CredentialsSettings(refs={_CREDENTIAL_REF: "test-key"}))
-    return config, build_llm(config, Settings(), credentials)
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as directory:
+        provider_dir = Path(directory) / "openai"
+        provider_dir.mkdir()
+        (provider_dir / "api-key").write_text("test-key")
+        credentials = CredentialResolver(CredentialsSettings(directory=directory))
+        return config, build_llm(config, Settings(), credentials)
 
 
 async def test_responses_pipeline_runs_registered_tool_and_continues_encrypted_reasoning():

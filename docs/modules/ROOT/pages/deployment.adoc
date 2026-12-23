@@ -218,7 +218,7 @@ app:
 
 Remove `optional: true` if you prefer the pod to fail with
 `CreateContainerConfigError` when the Secret is absent. Any further
-`envCustom` entry (for example `ONECX_CREDENTIALS__REFS`, below) belongs in the
+`envCustom` entry belongs in the
 same list.
 
 .Related speech settings
@@ -564,10 +564,10 @@ connection; `same-host` accepts origins whose hostname equals the WebSocket
 host (see <<exposing-ws-voice>>). Set in `helm/values.yaml`; override per
 environment only to tighten, not to relax.
 
-| Provider API keys (`ONECX_CREDENTIALS__REFS`)
-| Secret + `app.envCustom`, or `app.env_secrets`
-| See below
-| Only for agents with a provider `credentialRef`.
+| Provider API keys
+| Kubernetes Secret files mounted into the pod
+| `/var/run/onecx/credentials/<provider-id>/api-key`
+| Required for authenticated providers; see below.
 
 | Resources
 | `app.resources`
@@ -576,40 +576,14 @@ environment only to tighten, not to relax.
 (environment-dependent, not measured).
 |===
 
-.Storing `ONECX_CREDENTIALS__REFS`
-The value is a JSON object that maps the exact `credentialRef` string returned
-by ai-provider to the provider API key (see xref:configuration.adoc[]). It
-holds secrets, so keep it out of the checked-in values. Two ways to provide it:
-
-. *Recommended: your own Secret through `app.envCustom`.* Create the Secret
-like the AWS one and add the entry to the same `envCustom` list (restating the
-AWS entries, see above):
-+
-[source,yaml]
-----
-app:
-  envCustom:
-    # ... the three AWS entries ...
-    - name: ONECX_CREDENTIALS__REFS
-      valueFrom:
-        secretKeyRef:
-          name: onecx-pipecat-credentials
-          key: ONECX_CREDENTIALS__REFS
-----
-. *`app.env_secrets`.* The chart creates the Secret `<release>-pipecat-env`
-(a map of variable name to value, rendered through `tpl`) and references each
-key by its own name. The values then live in the Helm values, so inject them
-at deploy time from the secret store of the pipeline, for example with
-`--set-file` or an encrypted values file:
-+
-[source,yaml]
-----
-app:
-  env_secrets:
-    ONECX_CREDENTIALS__REFS: '{"credential://provider/<id>/api-key":"sk-..."}'
-----
-+
-These entries are appended before `envCustom` and have no `optional: true`.
+.Mounting provider credentials
+Mount each provider's Secret key at
+`/var/run/onecx/credentials/<provider-id>/api-key` in both the chat runtime and
+Pipecat pods. Set `ONECX_CREDENTIALS__DIRECTORY` to change Pipecat's base
+directory. A projected Secret volume can contain one source per provider; do
+not use `subPath` if Secret updates should reach the pod. Configure the mounts
+through your deployment system. Provider keys are not read from
+`ONECX_CREDENTIALS__REFS`.
 
 == CI workflows
 

@@ -139,11 +139,13 @@ class McpSettings(BaseSettings):
 
 
 class CredentialsSettings(BaseSettings):
-    """Operator-provisioned secrets, keyed by the ``credentialRef`` of the agent configuration."""
+    """Credential sources for provider and tool references."""
 
     model_config = SettingsConfigDict(env_prefix="ONECX_CREDENTIALS__")
 
-    # credentialRef (e.g. ``credential://provider/{id}/api-key``) -> secret.
+    directory: str = "/var/run/onecx/credentials"
+
+    # Tool credential references remain provisioned by the operator.
     refs: dict[str, SecretStr] = Field(default_factory=dict)
 
 

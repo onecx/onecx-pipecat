@@ -194,13 +194,17 @@ the session with `audio_message_too_large`. `0` disables it. PCM16 mono at
 audio, versus the 40 ms (1 280 byte) chunks chat-ui sends. Env:
 `ONECX_PIPELINE__MAX_AUDIO_MESSAGE_BYTES`.
 
+| `credentials.directory`
+| `/var/run/onecx/credentials`
+| Base directory for mounted provider credentials
+(`ONECX_CREDENTIALS__DIRECTORY`). A provider reference resolves to
+`<directory>/<provider-id>/api-key`; missing or blank files fail the session
+start closed (`config_unavailable`).
+
 | `credentials.refs`
 | `{}`
-| JSON map of `credentialRef` -> secret (`ONECX_CREDENTIALS__REFS`), e.g.
-`{"credential://provider/p1/api-key": "sk-..."}`. The LLM provider's
-`credentialRef` from the agent configuration is looked up here; an unknown or
-blank reference fails the session start closed (`config_unavailable`). Values
-are `SecretStr`: never logged, exposed by `/healthz`, or sent to the client.
+| JSON map of non-provider credential references to secrets
+(`ONECX_CREDENTIALS__REFS`). Provider keys are not read from this map.
 
 | `voice.origin_policy`
 | `deny`
